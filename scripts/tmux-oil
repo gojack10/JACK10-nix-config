@@ -2154,7 +2154,7 @@ end
 -- - CODEX: ~/.pi/agent/codex-usage-state.json, pooled per plan the way Pi's
 --   quotaBuckets does (extensions/codex-quota-extension/store.ts).
 -- - CLAUDE: the /usage answer Claude Code saves in ~/.claude.json.
--- - GEMINI: the reading agy's status line saves (~/.claude/quota-rows.js).
+-- - GEMINI: the reading agy's status line saves (~/.gemini/hooks/tmux-status.mjs).
 -- - ROOM: derived from the rows above; see room_row.
 -- A centred title and build line sit above the grid: $TMUX_OIL_BUILD (the
 -- config and tmux revisions Nix built this from) and this nvim's version.
@@ -2275,8 +2275,8 @@ local function codex_rows(now, windows)
   return rows
 end
 
--- quota-rows.js's renderQuotaRows: a passed reset reads ~100% until a fresh
--- reading; past ten minutes old the row says how old it is.
+-- A passed reset reads ~100% until a fresh reading; past ten minutes old the
+-- row says how old it is.
 local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, windows)
   local reset = reset_at ~= nil and reset_at <= now
   local remaining = reset and 100 or 100 - used

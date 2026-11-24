@@ -2163,6 +2163,12 @@ end
 -- popup: the session window closes the split first, so :q, :wq and <CR>
 -- still exit, and :q in the split quits from the session window. Test runs
 -- draw no footer.
+-- On a small terminal (Termius on the iPhone), where the footer would take
+-- more than a quarter of the screen, it is drawn instead as virtual lines
+-- under the last session row: the sessions keep the screen and scrolling
+-- down (a swipe, CTRL-E, or G then zt) shows the footer. nvim scrolls no
+-- further than the last row at the top, so the title and build line are
+-- left out when the footer would not fit under it.
 local usage = {}
 M.usage = usage
 local DIM, TEXT = "TmuxOilQuotaDim", "TmuxOilMeta"
@@ -2379,6 +2385,13 @@ local function usage_close()
   if win and vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
 end
 
+local function usage_clear_inline()
+  if usage.inline_mark and vim.api.nvim_buf_is_valid(M.buf) then
+    pcall(vim.api.nvim_buf_del_extmark, M.buf, usage.inline_ns, usage.inline_mark)
+  end
+  usage.inline_mark = nil
+end
+
 -- Groups sit in a grid, USAGE_GAP apart, each column as wide as its widest
 -- group, with as many columns as fit; the grid is centred on its actual
 -- width so it shares an axis with the centred header. Groups that don't fit
@@ -2445,12 +2458,33 @@ local function usage_draw()
   if usage.win and vim.api.nvim_get_current_win() == usage.win then return end
   local seconds, microseconds = vim.uv.gettimeofday()
   local groups = usage_groups(seconds * 1000 + math.floor(microseconds / 1000))
-  if #groups == 0 then return usage_close() end
+  if #groups == 0 then
+    usage_clear_inline()
+    return usage_close()
+  end
+  local rows = usage_lines(groups, vim.o.columns)
+  if #rows > vim.o.lines / 4 then
+    usage_close()
+    -- Under the last row: a blank row first when it fits; the title and
+    -- build line go when the footer would not fit beneath that row.
+    local fit = vim.api.nvim_win_get_height(M.win) - 1
+    if #rows < fit then
+      table.insert(rows, 1, {})
+    elseif #rows > fit then
+      table.remove(rows, 1)
+      table.remove(rows, 1)
+    end
+    usage.inline_ns = usage.inline_ns or vim.api.nvim_create_namespace("tmux-oil-usage-inline")
+    usage.inline_mark = vim.api.nvim_buf_set_extmark(M.buf, usage.inline_ns,
+      vim.api.nvim_buf_line_count(M.buf) - 1, 0,
+      { id = usage.inline_mark, virt_lines = rows, virt_lines_leftcol = true })
+    return
+  end
+  usage_clear_inline()
   if not (usage.buf and vim.api.nvim_buf_is_valid(usage.buf)) then
     usage.buf = vim.api.nvim_create_buf(false, true)
     usage.ns = vim.api.nvim_create_namespace("tmux-oil-usage")
   end
-  local rows = usage_lines(groups, vim.o.columns)
   local lines, marks = {}, {}
   for index, chunks in ipairs(rows) do
     local parts, col = {}, 0
@@ -2497,6 +2531,10 @@ local function usage_start()
   local group = vim.api.nvim_create_augroup("tmux_oil_usage", { clear = true })
   -- Leaving the split catches it up at once rather than on the next tick.
   vim.api.nvim_create_autocmd("WinEnter", { group = group, callback = usage_tick })
+  -- Keeps the footer drawn under the sessions on the last row while editing.
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    group = group, buffer = M.buf, callback = usage_tick,
+  })
   -- :q (or ZZ, Ctrl-W q) inside the split quits as if typed in the session
   -- window, so unsaved session edits still refuse it.
   vim.api.nvim_create_autocmd("WinClosed", {

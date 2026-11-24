@@ -7,9 +7,13 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    nixos-wsl = {
+      url = "github:nix-community/NixOS-WSL/main";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, home-manager, ... }:
+  outputs = { self, nixpkgs, home-manager, nixos-wsl, ... }:
     let
       # This configuration's GitHub source and commit, shown in tmux-oil's usage
       # header; "-dirty" when built from a working tree with uncommitted edits.
@@ -166,6 +170,32 @@
                   inherit (settings) fontSize fontSizeFoot fontSizeWaybar useSystemSway;
                 };
                 users.jack.imports = minimalSharedModules ++ linuxModules;
+              };
+            }
+          ];
+        };
+
+      # The ThinkPad itself runs Windows since November 2026; this is its
+      # Linux side, a NixOS distribution inside WSL. No desktop modules.
+      nixosConfigurations."10top-wsl" =
+        let settings = machines."10top";
+        in nixpkgs.lib.nixosSystem {
+          system = settings.system;
+          specialArgs = { inherit settings; };
+          modules = [
+            nixos-wsl.nixosModules.default
+            ./hosts/10top-wsl/configuration.nix
+            home-manager.nixosModules.home-manager
+            {
+              home-manager = {
+                useGlobalPkgs = true;
+                useUserPackages = true;
+                extraSpecialArgs = {
+                  hostname = "10top-wsl";
+                  inherit settings configSource;
+                  inherit (settings) fontSize fontSizeFoot fontSizeWaybar useSystemSway;
+                };
+                users.jack.imports = minimalSharedModules;
               };
             }
           ];

@@ -2218,33 +2218,16 @@ local function countdown(milliseconds)
   return #parts > 0 and table.concat(parts, ":") or "0S"
 end
 
-local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
-local function time_fraction(reset_at, now, kind)
-  return math.min(1, (reset_at - now) / WINDOW_MS[kind])
-end
-
-local function pace_text(pace, full)
-  return pace and string.format(pace >= 10 and "%.0f×" or "%.2f×", pace) or (full and "FULL" or "?")
-end
-
-local function pace_color(pace, full)
-  if not pace then return full and "TmuxOilGreen" or DIM end
-  return pace >= 1 and "TmuxOilGreen" or pace >= 0.5 and "TmuxOilYellow" or "TmuxOilRed"
-end
-
--- A full bar is even pace or better. The multiplier can exceed 1×.
-local function quota_row(windows, agent, kind, label, remaining, time_left, inferred, suffix)
+-- One footer row: dim label, 10-cell bar (yellow under 30%, red under 15%
+-- remaining), percent remaining marked "~" when inferred, dim suffix.
+local function quota_row(label, remaining, inferred, suffix)
   remaining = math.max(0, math.min(100, remaining))
-  local pace = time_left and remaining / 100 / time_left
-  local full = not pace and remaining == 100
-  windows[#windows + 1] = { agent = agent, kind = kind, pace = pace, full = full }
-  local filled = math.floor(math.min(1, pace or (full and 1 or 0)) * 10 + 0.5)
-  local color = pace_color(pace, full)
+  local filled = math.floor(remaining / 10 + 0.5)
+  local color = remaining < 15 and "TmuxOilRed" or remaining < 30 and "TmuxOilYellow" or TEXT
   return {
     { label, DIM },
     { string.rep("█", filled) .. string.rep("░", 10 - filled), color },
-    { " " .. pace_text(pace, full), color },
-    { (inferred and " ~" or " ") .. string.format("%.1f%% left", remaining) .. suffix, DIM },
+    { (inferred and "~" or " ") .. string.format("%5.1f%%", remaining) .. suffix, DIM },
   }
 end
 
@@ -2261,9 +2244,7 @@ local function codex_rows(now, windows)
       end
     end
     for _, minutes in ipairs({ 300, 10080 }) do
-      local window = minutes == 300 and "5H" or "WEEK"
       local remaining, samples, refills, verifying, blocked = 0, 0, {}, false, true
-      local time_left = 0
       for _, account in ipairs(members) do
         local own, exhausted = nil, false
         for _, window in ipairs(account.windows or {}) do
@@ -2276,12 +2257,9 @@ local function codex_rows(now, windows)
         if own then
           samples, remaining = samples + 1, remaining + 100 - own.pctUsed
           blocked = blocked and exhausted
-          if own.pctUsed == 0 then
-            time_left = time_left + 1 -- untouched account has its whole window
-          elseif own.resetAt * 1000 <= now then
+          if own.resetAt * 1000 <= now then
             verifying = true
-          else
-            time_left = time_left + time_fraction(own.resetAt * 1000, now, window)
+          elseif own.pctUsed > 0 then
             refills[own.resetAt] = (refills[own.resetAt] or 0) + own.pctUsed
           end
         end
@@ -2298,11 +2276,11 @@ local function codex_rows(now, windows)
         local suffix = table.concat(schedule, " ")
         if suffix == "" and verifying then suffix = "RESETS ?" end
         if blocked then suffix = suffix == "" and "BLOCKED" or suffix .. " BLOCKED" end
-        -- Pool the time budgets of the same accounts as the quota; the
-        -- first refill in the schedule is not the reset for the entire pool.
-        rows[#rows + 1] = quota_row(windows, "CODEX", window, string.format("CODEX %-4s %s", bucket, window),
-          remaining / samples, not verifying and at[1] and time_left / samples or nil,
+        local window = minutes == 300 and "5H" or "WEEK"
+        rows[#rows + 1] = quota_row(string.format("CODEX %-4s %s", bucket, window), remaining / samples,
           false, suffix ~= "" and "   " .. suffix or "")
+        windows[#windows + 1] = { agent = "CODEX", kind = window, remaining = remaining / samples,
+          reset_at = at[1] and at[1] * 1000 }
       end
     end
   end
@@ -2318,8 +2296,8 @@ local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, 
   if fetched_at and now - fetched_at > 600000 then
     suffix = suffix .. "   AS OF " .. countdown(math.floor((now - fetched_at) / 60000) * 60000) .. " AGO"
   end
-  local time_left = reset_at and not reset and time_fraction(reset_at, now, kind)
-  return quota_row(windows, agent, kind, label, remaining, time_left, reset, suffix)
+  windows[#windows + 1] = { agent = agent, kind = kind, remaining = remaining, reset_at = reset_at }
+  return quota_row(label, remaining, reset, suffix)
 end
 
 local function claude_rows(now, windows)
@@ -2359,24 +2337,25 @@ end
 -- even rate lasts, 0.50x means slow to half. Arithmetic on the readings,
 -- not a usage forecast. Each agent shows its tightest window of the kind;
 -- FULL means none of its windows of that kind is running down.
-local function room_row(kind, windows)
+local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
+local function room_row(kind, windows, now)
   local row = { { "ROOM " .. kind, DIM } }
   for index, agent in ipairs({ "CLAUDE", "GEMINI", "CODEX" }) do
-    local present, unknown, room = false, false, nil
+    local present, room = false, nil
     for _, window in ipairs(windows) do
       if window.agent == agent and window.kind == kind then
         present = true
-        if window.pace then
-          room = math.min(room or window.pace, window.pace)
-        elseif not window.full then
-          unknown = true
+        if window.reset_at and window.reset_at > now then
+          local value = window.remaining / 100 / ((window.reset_at - now) / WINDOW_MS[kind])
+          room = room and math.min(room, value) or value
         end
       end
     end
     local gap = index > 1 and "   " or ""
     if present then
-      if unknown then room = nil end
-      local text, color = pace_text(room, not unknown), pace_color(room, not unknown)
+      local text = room == nil and "FULL" or string.format(room >= 10 and "%.0f×" or "%.2f×", room)
+      local color = (room == nil or room >= 1) and "TmuxOilGreen" or room >= 0.5 and "TmuxOilYellow"
+        or "TmuxOilRed"
       row[#row + 1] = { gap .. agent .. " ", DIM }
       row[#row + 1] = { string.rep(" ", 5 - vim.fn.strchars(text)) .. text, color }
     else
@@ -2394,7 +2373,7 @@ local function usage_groups(now)
   for _, rows in ipairs({ codex_rows(now, windows), claude_rows(now, windows), gemini_rows(now, windows) }) do
     if #rows > 0 then groups[#groups + 1] = rows end
   end
-  if #windows > 0 then groups[#groups + 1] = { room_row("WEEK", windows), room_row("5H", windows) } end
+  if #windows > 0 then groups[#groups + 1] = { room_row("WEEK", windows, now), room_row("5H", windows, now) } end
   local width = 0
   for _, rows in ipairs(groups) do
     for _, row in ipairs(rows) do width = math.max(width, #row[1][1]) end

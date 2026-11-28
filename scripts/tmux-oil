@@ -2161,7 +2161,7 @@ end
 --   quotaBuckets does (extensions/codex-quota-extension/store.ts).
 -- - CLAUDE: the /usage answer Claude Code saves in ~/.claude.json.
 -- - GEMINI: the reading agy's status line saves (~/.gemini/hooks/tmux-status.mjs).
--- - ROOM: derived from the rows above; see room_row.
+-- - ROOM: weekly balance at reset at 10% per day; 5H balance vs even pace.
 -- A centred title and build line sit above the grid: $TMUX_OIL_BUILD (the
 -- config and tmux revisions Nix built this from) and this nvim's version.
 -- Ctrl-W j or a click moves into the split to select and yank its text; it
@@ -2220,31 +2220,29 @@ end
 
 -- One footer row: dim label, 10-cell bar (yellow under 30%, red under 15%
 -- remaining), percent remaining marked "~" when inferred, dim suffix.
-local function quota_row(label, remaining, inferred, suffix)
+local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
+local function quota_row(label, kind, remaining, inferred, suffix, time_left)
   remaining = math.max(0, math.min(100, remaining))
   local filled = math.floor(remaining / 10 + 0.5)
   local color = remaining < 15 and "TmuxOilRed" or remaining < 30 and "TmuxOilYellow" or TEXT
+  local balance, ink = remaining == 100 and "FULL" or "?", DIM
+  if time_left then
+    -- 10% per day for seven days is 70% per weekly window.
+    local room = remaining - math.min(1, time_left) * (kind == "WEEK" and 70 or 100)
+    balance = room == 0 and "0.00%" or string.format("%+.2f%%", room)
+    ink = room < 0 and "TmuxOilRed" or room <= 1 and "TmuxOilYellow" or "TmuxOilGreen"
+  end
   return {
-    { label, DIM },
+    { label, DIM }, { string.format("%8s  ", balance), ink },
     { string.rep("█", filled) .. string.rep("░", 10 - filled), color },
     { (inferred and "~" or " ") .. string.format("%5.1f%%", remaining) .. suffix, DIM },
   }
 end
 
-local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
-
--- Same units for a single window or a pool: fraction of quota left and
--- fraction of account-window time left, averaged over the same members.
-local function room_window(agent, kind, remaining, time_left, scope)
-  -- Positive means more quota spent than the elapsed share of the window.
-  local over = time_left and 100 * (math.min(1, time_left) - remaining)
-  return { agent = agent, kind = kind, scope = scope, over = over, full = remaining == 1 }
-end
-
 -- Pi's quotaBuckets + renderQuotaLines: accounts pooled by plan (PLUS, PRO);
 -- remaining is the members' average; refills are summed per reset time.
-local function codex_rows(now, windows)
-  local state, rows = read_json(vim.env.HOME .. "/.pi/agent/codex-usage-state.json"), {}
+local function codex_rows(now, rows)
+  local state = read_json(vim.env.HOME .. "/.pi/agent/codex-usage-state.json")
   for _, bucket in ipairs({ "PLUS", "PRO" }) do
     local members = {}
     for _, account in ipairs(state and state.accounts or {}) do
@@ -2295,111 +2293,75 @@ local function codex_rows(now, windows)
         if suffix == "" and verifying then suffix = "RESETS ?" end
         if blocked then suffix = suffix == "" and "BLOCKED" or suffix .. " BLOCKED" end
         local window = minutes == 300 and "5H" or "WEEK"
-        rows[#rows + 1] = quota_row(string.format("CODEX %-4s %s", bucket, window), remaining / samples,
-          false, suffix ~= "" and "   " .. suffix or "")
-        windows[#windows + 1] = room_window("CODEX", window, remaining / (samples * 100),
-          not unknown_time and at[1] and time_left / samples, bucket)
+        table.insert(rows[window], quota_row("CODEX " .. bucket, window, remaining / samples,
+          false, suffix ~= "" and "   " .. suffix or "", not unknown_time and at[1] and time_left / samples))
       end
     end
   end
-  return rows
 end
 
 -- A passed reset reads ~100% until a fresh reading; past ten minutes old the
 -- row says how old it is.
-local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, windows, scope)
+local function reading_row(label, kind, used, reset_at, fetched_at, now)
   local reset = reset_at ~= nil and reset_at <= now
   local remaining = reset and 100 or 100 - used
   local suffix = (reset_at and reset_at > now) and "   RESETS " .. countdown(reset_at - now) or ""
   if fetched_at and now - fetched_at > 600000 then
     suffix = suffix .. "   AS OF " .. countdown(math.floor((now - fetched_at) / 60000) * 60000) .. " AGO"
   end
-  windows[#windows + 1] = room_window(agent, kind, remaining / 100,
-    reset_at and not reset and (reset_at - now) / WINDOW_MS[kind], scope)
-  return quota_row(label, remaining, reset, suffix)
+  return quota_row(label, kind, remaining, reset, suffix, reset_at and not reset and (reset_at - now) / WINDOW_MS[kind])
 end
 
-local function claude_rows(now, windows)
+local function claude_rows(now, rows)
   local saved = (read_json(vim.env.HOME .. "/.claude.json") or {}).cachedUsageUtilization or {}
-  local limits, rows = (saved.utilization or {}).limits or {}, {}
+  local limits = (saved.utilization or {}).limits or {}
   for _, kind in ipairs({ "session", "weekly_all", "weekly_scoped" }) do
     for _, limit in ipairs(limits) do
       local model = ((limit.scope or {}).model or {}).display_name
       if limit.kind == kind and type(limit.percent) == "number" and (kind ~= "weekly_scoped" or model) then
-        local label = kind == "session" and "CLAUDE 5H" or kind == "weekly_all" and "CLAUDE WEEK ALL"
-          or "CLAUDE " .. tostring(model):upper() .. " WEEK"
-        rows[#rows + 1] = reading_row("CLAUDE", label, kind == "session" and "5H" or "WEEK",
-          limit.percent, iso_ms(limit.resets_at), saved.fetchedAtMs, now, windows,
-          kind == "weekly_all" and "ALL" or kind == "weekly_scoped" and tostring(model):upper() or nil)
+        local window = kind == "session" and "5H" or "WEEK"
+        local label = kind == "session" and "CLAUDE" or kind == "weekly_all" and "CLAUDE ALL"
+          or "CLAUDE " .. tostring(model):upper()
+        table.insert(rows[window], reading_row(label, window, limit.percent, iso_ms(limit.resets_at), saved.fetchedAtMs, now))
       end
     end
   end
-  return rows
 end
 
 -- An untouched window's reset time slides with the clock, so it has none.
-local function gemini_rows(now, windows)
-  local saved, rows = read_json(vim.env.HOME .. "/.gemini/tmux-status/quota.json") or {}, {}
+local function gemini_rows(now, rows)
+  local saved = read_json(vim.env.HOME .. "/.gemini/tmux-status/quota.json") or {}
   for _, window in ipairs({ { "5H", "gemini-5h" }, { "WEEK", "gemini-weekly" } }) do
     local bucket = (saved.quota or {})[window[2]] or {}
     local fraction = bucket.remaining_fraction
     if type(fraction) == "number" then
-      rows[#rows + 1] = reading_row("GEMINI", "GEMINI " .. window[1], window[1], 100 - fraction * 100,
-        fraction < 1 and iso_ms(bucket.reset_time) or nil, saved.fetchedAt, now, windows)
+      table.insert(rows[window[1]], reading_row("GEMINI", window[1], 100 - fraction * 100,
+        fraction < 1 and iso_ms(bucket.reset_time) or nil, saved.fetchedAt, now))
     end
   end
-  return rows
-end
-
--- Show the tightest active limit, in percentage points over or under budget.
-local function room_row(kind, windows)
-  local row = { { "ROOM " .. kind .. " (pts)", DIM } }
-  for index, agent in ipairs({ "CLAUDE", "GEMINI", "CODEX" }) do
-    local present, unknown, tightest = false, false, nil
-    for _, window in ipairs(windows) do
-      if window.agent == agent and window.kind == kind then
-        present = true
-        if window.over then
-          if not tightest or window.over > tightest.over then tightest = window end
-        elseif not window.full then
-          unknown = true
-        end
-      end
-    end
-    local gap = index > 1 and "   " or ""
-    if present then
-      local label, text, color = agent, unknown and "?" or "FULL", unknown and DIM or "TmuxOilGreen"
-      if tightest and not unknown then
-        if tightest.scope then label = label .. " " .. tightest.scope end
-        local over = tightest.over
-        text = math.abs(over) < 0.05 and "on pace"
-          or string.format("%.1f %s", math.abs(over), over > 0 and "over" or "under")
-        color = over >= 0.05 and "TmuxOilYellow" or "TmuxOilGreen"
-      end
-      row[#row + 1] = { gap .. label .. " ", DIM }
-      row[#row + 1] = { text, color }
-    else
-      row[#row + 1] = { gap .. string.rep(" ", #agent + 6), DIM }
-    end
-  end
-  return row
 end
 
 -- Groups of rows (each a list of { text, highlight } chunks), every label
 -- padded to one width so bars line up across groups.
 local function usage_groups(now)
-  local windows = {}
-  local groups = {}
-  for _, rows in ipairs({ codex_rows(now, windows), claude_rows(now, windows), gemini_rows(now, windows) }) do
-    if #rows > 0 then groups[#groups + 1] = rows end
+  local sections, groups = { WEEK = {}, ["5H"] = {} }, {}
+  claude_rows(now, sections)
+  codex_rows(now, sections)
+  gemini_rows(now, sections)
+  for _, kind in ipairs({ "WEEK", "5H" }) do
+    local rows = sections[kind]
+    if #rows > 0 then
+      local heading = kind == "WEEK" and "WEEK @ 10%/DAY" or "5H EVEN PACE"
+      table.insert(rows, 1, { { heading, TEXT }, { "    ROOM  QUOTA LEFT", TEXT } })
+      groups[#groups + 1] = rows
+    end
   end
-  if #windows > 0 then groups[#groups + 1] = { room_row("WEEK", windows), room_row("5H", windows) } end
   local width = 0
   for _, rows in ipairs(groups) do
-    for _, row in ipairs(rows) do width = math.max(width, #row[1][1]) end
+    for _, row in ipairs(rows) do width = math.max(width, vim.fn.strdisplaywidth(row[1][1])) end
   end
   for _, rows in ipairs(groups) do
-    for _, row in ipairs(rows) do row[1][1] = row[1][1] .. string.rep(" ", width - #row[1][1] + 1) end
+    for _, row in ipairs(rows) do row[1][1] = row[1][1] .. string.rep(" ", width - vim.fn.strdisplaywidth(row[1][1]) + 2) end
   end
   return groups
 end
@@ -2418,32 +2380,17 @@ local function usage_clear_inline()
   usage.inline_mark = nil
 end
 
--- Groups sit in a grid, USAGE_GAP apart, each column as wide as its widest
--- group, with as many columns as fit; the grid is centred on its actual
--- width so it shares an axis with the centred header. Groups that don't fit
--- wrap into another band (a blank row apart) under the column above. Widths
--- keep the widest row seen so far, so ticking countdowns never shift it.
-local USAGE_GAP = 6
+-- Stack both windows on one column grid. Keep the widest row seen so far
+-- so countdowns ticking down don't shift every plan sideways.
 local function usage_lines(groups, columns)
-  usage.widths = usage.widths or {}
-  for index, rows in ipairs(groups) do
+  for _, rows in ipairs(groups) do
     for _, row in ipairs(rows) do
       local width = 0
       for _, chunk in ipairs(row) do width = width + vim.fn.strdisplaywidth(chunk[1]) end
-      usage.widths[index] = math.max(usage.widths[index] or 0, width)
+      usage.width = math.max(usage.width or 0, width)
     end
   end
-  local per_band, widths, total = #groups + 1, nil, nil
-  repeat
-    per_band, widths, total = per_band - 1, {}, -USAGE_GAP
-    for index = 1, #groups do
-      local column = (index - 1) % per_band + 1
-      widths[column] = math.max(widths[column] or 0, usage.widths[index])
-    end
-    for _, width in ipairs(widths) do total = total + width + USAGE_GAP end
-  until total <= columns or per_band == 1
-  local starts, at = {}, math.max(0, math.floor((columns - total) / 2))
-  for column, width in ipairs(widths) do starts[column], at = at, at + width + USAGE_GAP end
+  local margin = string.rep(" ", math.max(0, math.floor((columns - usage.width) / 2)))
 
   local lines = {}
   local function centred(text, group)
@@ -2455,22 +2402,11 @@ local function usage_lines(groups, columns)
   centred("AGENT PLAN QUOTA", "TmuxOilGroup")
   centred((build and build ~= "" and build .. " - " or "")
     .. string.format("nvim %d.%d.%d", version.major, version.minor, version.patch), DIM)
-  for first = 1, #groups, per_band do
+  for _, rows in ipairs(groups) do
     lines[#lines + 1] = {}
-    local last = math.min(#groups, first + per_band - 1)
-    local height = 0
-    for index = first, last do height = math.max(height, #groups[index]) end
-    for row = 1, height do
-      local line, col = {}, 0
-      for index = first, last do
-        local start = starts[index - first + 1]
-        for _, chunk in ipairs(groups[index][row] or {}) do
-          if start > col then line[#line + 1] = { string.rep(" ", start - col), TEXT } end
-          col = math.max(col, start)
-          line[#line + 1] = chunk
-          col, start = col + vim.fn.strdisplaywidth(chunk[1]), 0
-        end
-      end
+    for _, row in ipairs(rows) do
+      local line = { { margin, TEXT } }
+      vim.list_extend(line, row)
       lines[#lines + 1] = line
     end
   end

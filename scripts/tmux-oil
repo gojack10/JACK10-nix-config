@@ -2235,14 +2235,10 @@ local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
 
 -- Same units for a single window or a pool: fraction of quota left and
 -- fraction of account-window time left, averaged over the same members.
-local function room_window(agent, kind, remaining, time_left)
-  local pace
-  if remaining == 0 and time_left and time_left > 0 then
-    pace = 0
-  elseif remaining > 0 and remaining < 1 and time_left and time_left > 0 and time_left < 1 then
-    pace = (remaining / time_left) / ((1 - remaining) / (1 - time_left))
-  end
-  return { agent = agent, kind = kind, pace = pace, full = remaining == 1 }
+local function room_window(agent, kind, remaining, time_left, scope)
+  -- Positive means more quota spent than the elapsed share of the window.
+  local over = time_left and 100 * (math.min(1, time_left) - remaining)
+  return { agent = agent, kind = kind, scope = scope, over = over, full = remaining == 1 }
 end
 
 -- Pi's quotaBuckets + renderQuotaLines: accounts pooled by plan (PLUS, PRO);
@@ -2302,7 +2298,7 @@ local function codex_rows(now, windows)
         rows[#rows + 1] = quota_row(string.format("CODEX %-4s %s", bucket, window), remaining / samples,
           false, suffix ~= "" and "   " .. suffix or "")
         windows[#windows + 1] = room_window("CODEX", window, remaining / (samples * 100),
-          not unknown_time and time_left / samples)
+          not unknown_time and at[1] and time_left / samples, bucket)
       end
     end
   end
@@ -2311,7 +2307,7 @@ end
 
 -- A passed reset reads ~100% until a fresh reading; past ten minutes old the
 -- row says how old it is.
-local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, windows)
+local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, windows, scope)
   local reset = reset_at ~= nil and reset_at <= now
   local remaining = reset and 100 or 100 - used
   local suffix = (reset_at and reset_at > now) and "   RESETS " .. countdown(reset_at - now) or ""
@@ -2319,7 +2315,7 @@ local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, 
     suffix = suffix .. "   AS OF " .. countdown(math.floor((now - fetched_at) / 60000) * 60000) .. " AGO"
   end
   windows[#windows + 1] = room_window(agent, kind, remaining / 100,
-    reset_at and not reset and (reset_at - now) / WINDOW_MS[kind])
+    reset_at and not reset and (reset_at - now) / WINDOW_MS[kind], scope)
   return quota_row(label, remaining, reset, suffix)
 end
 
@@ -2333,7 +2329,8 @@ local function claude_rows(now, windows)
         local label = kind == "session" and "CLAUDE 5H" or kind == "weekly_all" and "CLAUDE WEEK ALL"
           or "CLAUDE " .. tostring(model):upper() .. " WEEK"
         rows[#rows + 1] = reading_row("CLAUDE", label, kind == "session" and "5H" or "WEEK",
-          limit.percent, iso_ms(limit.resets_at), saved.fetchedAtMs, now, windows)
+          limit.percent, iso_ms(limit.resets_at), saved.fetchedAtMs, now, windows,
+          kind == "weekly_all" and "ALL" or kind == "weekly_scoped" and tostring(model):upper() or nil)
       end
     end
   end
@@ -2354,17 +2351,16 @@ local function gemini_rows(now, windows)
   return rows
 end
 
--- ROOM: rate needed to finish at reset / average rate so far. The
--- tightest window sets the agent's multiplier: 1× keep pace, 2× double it.
+-- Show the tightest active limit, in percentage points over or under budget.
 local function room_row(kind, windows)
-  local row = { { "ROOM " .. kind, DIM } }
+  local row = { { "ROOM " .. kind .. " (pts)", DIM } }
   for index, agent in ipairs({ "CLAUDE", "GEMINI", "CODEX" }) do
-    local present, unknown, room = false, false, nil
+    local present, unknown, tightest = false, false, nil
     for _, window in ipairs(windows) do
       if window.agent == agent and window.kind == kind then
         present = true
-        if window.pace then
-          room = math.min(room or window.pace, window.pace)
+        if window.over then
+          if not tightest or window.over > tightest.over then tightest = window end
         elseif not window.full then
           unknown = true
         end
@@ -2372,11 +2368,16 @@ local function room_row(kind, windows)
     end
     local gap = index > 1 and "   " or ""
     if present then
-      local text = unknown and "?" or room == nil and "FULL" or string.format(room >= 10 and "%.0f×" or "%.2f×", room)
-      local color = unknown and DIM or (room == nil or room >= 1) and "TmuxOilGreen"
-        or room >= 0.5 and "TmuxOilYellow" or "TmuxOilRed"
-      row[#row + 1] = { gap .. agent .. " ", DIM }
-      row[#row + 1] = { string.rep(" ", 5 - vim.fn.strchars(text)) .. text, color }
+      local label, text, color = agent, unknown and "?" or "FULL", unknown and DIM or "TmuxOilGreen"
+      if tightest and not unknown then
+        if tightest.scope then label = label .. " " .. tightest.scope end
+        local over = tightest.over
+        text = math.abs(over) < 0.05 and "on pace"
+          or string.format("%.1f %s", math.abs(over), over > 0 and "over" or "under")
+        color = over >= 0.05 and "TmuxOilYellow" or "TmuxOilGreen"
+      end
+      row[#row + 1] = { gap .. label .. " ", DIM }
+      row[#row + 1] = { text, color }
     else
       row[#row + 1] = { gap .. string.rep(" ", #agent + 6), DIM }
     end

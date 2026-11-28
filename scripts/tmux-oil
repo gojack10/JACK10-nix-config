@@ -64,6 +64,11 @@ local function validate_name(name)
 end
 M.validate_name = validate_name
 
+-- tmux reads targets as session:window.pane, so a typed ':' or '.' becomes '-'.
+local function clean_name(name)
+  return (name:gsub("[:.]", "-"))
+end
+
 -- A "# name" row starts a group; each session stores its group in @oil_group.
 local function validate_group(name)
   if type(name) ~= "string" or name == "" then
@@ -1807,7 +1812,7 @@ local function editor_manifest(lines)
       if id ~= "+" and not M.baseline.by_id[id] then
         fail("session " .. id .. " no longer exists in the saved baseline; undo cannot restore killed processes")
       end
-      encoded[#encoded + 1] = id .. "\t" .. vim.json.encode(validate_name(line))
+      encoded[#encoded + 1] = id .. "\t" .. vim.json.encode(validate_name(clean_name(line)))
     end
   end
   return table.concat(encoded, "\n")
@@ -2051,8 +2056,9 @@ function M.save()
   local state = identity.checked()
   for row, token in ipairs(state.tokens) do
     if not identity.bindings[token] then
-      identity.bindings[token] = (result.created_ids or {})[state.lines[row]]
-        or (M.recovered_creates or {})[state.lines[row]]
+      local name = clean_name(state.lines[row])
+      identity.bindings[token] = (result.created_ids or {})[name]
+        or (M.recovered_creates or {})[name]
     end
   end
   vim.bo[M.buf].modified = false

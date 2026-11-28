@@ -2374,21 +2374,28 @@ local function room_rows(windows)
   return rows
 end
 
--- Groups of rows (each a list of { text, highlight } chunks), every label
--- padded to one width so bars line up across groups.
-local function usage_groups(now)
-  local windows = {}
-  local groups = {}
-  for _, rows in ipairs({ codex_rows(now, windows), claude_rows(now, windows), gemini_rows(now, windows) }) do
-    if #rows > 0 then groups[#groups + 1] = rows end
-  end
-  if #windows > 0 then groups[#groups + 1] = room_rows(windows) end
+-- Align all quota bars together, but let ROOM use its own narrower labels.
+local function align_labels(groups)
   local width = 0
   for _, rows in ipairs(groups) do
     for _, row in ipairs(rows) do width = math.max(width, vim.fn.strdisplaywidth(row[1][1])) end
   end
   for _, rows in ipairs(groups) do
     for _, row in ipairs(rows) do row[1][1] = row[1][1] .. string.rep(" ", width - vim.fn.strdisplaywidth(row[1][1]) + 1) end
+  end
+end
+
+local function usage_groups(now)
+  local windows = {}
+  local groups = {}
+  for _, rows in ipairs({ codex_rows(now, windows), claude_rows(now, windows), gemini_rows(now, windows) }) do
+    if #rows > 0 then groups[#groups + 1] = rows end
+  end
+  align_labels(groups)
+  if #windows > 0 then
+    local room = room_rows(windows)
+    align_labels({ room })
+    groups[#groups + 1] = room
   end
   return groups
 end
@@ -2431,6 +2438,28 @@ local function usage_lines(groups, columns)
     end
     for _, width in ipairs(widths) do total = total + width + USAGE_GAP end
   until total <= columns or per_band == 1
+  -- ROOM is last, so it can also use empty columns to its right. Only fold
+  -- it if both copies fit without pushing another quota group to a new band.
+  local room = groups[#groups]
+  local room_column = (#groups - 1) % per_band + 1
+  local left_width = 0
+  for i = 1, room_column - 1 do left_width = left_width + widths[i] + USAGE_GAP end
+  local header_width = vim.fn.strdisplaywidth(room[1][1][1] .. room[1][2][1])
+  local room_width = header_width * 2 + USAGE_GAP
+  if #room >= 4 and left_width + room_width <= columns then
+    local function pair(left, right)
+      local line = { unpack(left) }
+      if right then
+        line[#line + 1] = { string.rep(" ", USAGE_GAP), DIM }
+        vim.list_extend(line, right)
+      end
+      return line
+    end
+    local folded = { pair(room[1], room[1]) }
+    for i = 2, #room, 2 do folded[#folded + 1] = pair(room[i], room[i + 1]) end
+    groups[#groups] = folded
+    total = math.max(total, left_width + room_width)
+  end
   local starts, at = {}, math.max(0, math.floor((columns - total) / 2))
   for column, width in ipairs(widths) do starts[column], at = at, at + width + USAGE_GAP end
 

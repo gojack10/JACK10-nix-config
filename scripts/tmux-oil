@@ -2231,6 +2231,20 @@ local function quota_row(label, remaining, inferred, suffix)
   }
 end
 
+local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
+
+-- Same units for a single window or a pool: fraction of quota left and
+-- fraction of account-window time left, averaged over the same members.
+local function room_window(agent, kind, remaining, time_left)
+  local pace
+  if remaining == 0 and time_left and time_left > 0 then
+    pace = 0
+  elseif remaining > 0 and remaining < 1 and time_left and time_left > 0 and time_left < 1 then
+    pace = (remaining / time_left) / ((1 - remaining) / (1 - time_left))
+  end
+  return { agent = agent, kind = kind, pace = pace, full = remaining == 1 }
+end
+
 -- Pi's quotaBuckets + renderQuotaLines: accounts pooled by plan (PLUS, PRO);
 -- remaining is the members' average; refills are summed per reset time.
 local function codex_rows(now, windows)
@@ -2245,6 +2259,7 @@ local function codex_rows(now, windows)
     end
     for _, minutes in ipairs({ 300, 10080 }) do
       local remaining, samples, refills, verifying, blocked = 0, 0, {}, false, true
+      local time_left, unknown_time = 0, false
       for _, account in ipairs(members) do
         local own, exhausted = nil, false
         for _, window in ipairs(account.windows or {}) do
@@ -2257,6 +2272,13 @@ local function codex_rows(now, windows)
         if own then
           samples, remaining = samples + 1, remaining + 100 - own.pctUsed
           blocked = blocked and exhausted
+          if own.pctUsed == 0 then
+            time_left = time_left + 1 -- an untouched allowance has a full window to spend
+          elseif own.resetAt * 1000 > now then
+            time_left = time_left + math.min(1, (own.resetAt * 1000 - now) / (minutes * 60000))
+          else
+            unknown_time = true -- waiting for this account's post-reset reading
+          end
           if own.resetAt * 1000 <= now then
             verifying = true
           elseif own.pctUsed > 0 then
@@ -2279,8 +2301,8 @@ local function codex_rows(now, windows)
         local window = minutes == 300 and "5H" or "WEEK"
         rows[#rows + 1] = quota_row(string.format("CODEX %-4s %s", bucket, window), remaining / samples,
           false, suffix ~= "" and "   " .. suffix or "")
-        windows[#windows + 1] = { agent = "CODEX", kind = window, remaining = remaining / samples,
-          reset_at = at[1] and at[1] * 1000 }
+        windows[#windows + 1] = room_window("CODEX", window, remaining / (samples * 100),
+          not unknown_time and time_left / samples)
       end
     end
   end
@@ -2296,7 +2318,8 @@ local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, 
   if fetched_at and now - fetched_at > 600000 then
     suffix = suffix .. "   AS OF " .. countdown(math.floor((now - fetched_at) / 60000) * 60000) .. " AGO"
   end
-  windows[#windows + 1] = { agent = agent, kind = kind, remaining = remaining, reset_at = reset_at }
+  windows[#windows + 1] = room_window(agent, kind, remaining / 100,
+    reset_at and not reset and (reset_at - now) / WINDOW_MS[kind])
   return quota_row(label, remaining, reset, suffix)
 end
 
@@ -2331,31 +2354,27 @@ local function gemini_rows(now, windows)
   return rows
 end
 
--- ROOM: how fast each agent's plan can be spent, as a multiple of an even
--- pace, and still last until its window resets: remaining fraction over the
--- fraction of the window still to run. 1.00x is even, 2.00x means twice an
--- even rate lasts, 0.50x means slow to half. Arithmetic on the readings,
--- not a usage forecast. Each agent shows its tightest window of the kind;
--- FULL means none of its windows of that kind is running down.
-local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
-local function room_row(kind, windows, now)
+-- ROOM: rate needed to finish at reset / average rate so far. The
+-- tightest window sets the agent's multiplier: 1× keep pace, 2× double it.
+local function room_row(kind, windows)
   local row = { { "ROOM " .. kind, DIM } }
   for index, agent in ipairs({ "CLAUDE", "GEMINI", "CODEX" }) do
-    local present, room = false, nil
+    local present, unknown, room = false, false, nil
     for _, window in ipairs(windows) do
       if window.agent == agent and window.kind == kind then
         present = true
-        if window.reset_at and window.reset_at > now then
-          local value = window.remaining / 100 / ((window.reset_at - now) / WINDOW_MS[kind])
-          room = room and math.min(room, value) or value
+        if window.pace then
+          room = math.min(room or window.pace, window.pace)
+        elseif not window.full then
+          unknown = true
         end
       end
     end
     local gap = index > 1 and "   " or ""
     if present then
-      local text = room == nil and "FULL" or string.format(room >= 10 and "%.0f×" or "%.2f×", room)
-      local color = (room == nil or room >= 1) and "TmuxOilGreen" or room >= 0.5 and "TmuxOilYellow"
-        or "TmuxOilRed"
+      local text = unknown and "?" or room == nil and "FULL" or string.format(room >= 10 and "%.0f×" or "%.2f×", room)
+      local color = unknown and DIM or (room == nil or room >= 1) and "TmuxOilGreen"
+        or room >= 0.5 and "TmuxOilYellow" or "TmuxOilRed"
       row[#row + 1] = { gap .. agent .. " ", DIM }
       row[#row + 1] = { string.rep(" ", 5 - vim.fn.strchars(text)) .. text, color }
     else
@@ -2373,7 +2392,7 @@ local function usage_groups(now)
   for _, rows in ipairs({ codex_rows(now, windows), claude_rows(now, windows), gemini_rows(now, windows) }) do
     if #rows > 0 then groups[#groups + 1] = rows end
   end
-  if #windows > 0 then groups[#groups + 1] = { room_row("WEEK", windows, now), room_row("5H", windows, now) } end
+  if #windows > 0 then groups[#groups + 1] = { room_row("WEEK", windows), room_row("5H", windows) } end
   local width = 0
   for _, rows in ipairs(groups) do
     for _, row in ipairs(rows) do width = math.max(width, #row[1][1]) end

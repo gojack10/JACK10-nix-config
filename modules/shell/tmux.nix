@@ -169,15 +169,7 @@ in {
       # exits, or something kills it), move to the most recently used
       # remaining session instead of dropping out of tmux.
       set -g detach-on-destroy off
-      # prefix+x on a session's last pane closes the session, then opens
-      # tmux-oil so you can pick where to go. With no other session left,
-      # it closes as before and tmux exits.
-      bind x if-shell -F '#{&&:#{==:#{window_panes},1},#{&&:#{==:#{session_windows},1},#{>:#{server_sessions},1}}}' {
-        kill-pane
-        display-popup -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E '$HOME/.local/bin/tmux-oil'
-      } {
-        kill-pane
-      }
+      bind x kill-pane
       bind X kill-window
       # Keep choose-tree's terminal preview visible; -N starts hidden.
       # -Z zooms tree mode so the preview can use the whole client.

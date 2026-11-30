@@ -2150,7 +2150,39 @@ function M.jump()
     fail("buffer has unsaved changes - :wq to apply or abandon before jumping")
   end
   M.tmux({ "switch-client", "-t", id })
+  M.jumped = true
   vim.cmd("q!")
+end
+
+-- Quitting without choosing a session (<CR>) returns the client to the
+-- session the menu was opened from while that session is alive. With no
+-- such session -- prefix+x just closed it, `ts` attached from outside tmux
+-- (both set TMUX_OIL_ON_QUIT=detach), or it was deleted while the menu was
+-- open -- the client detaches rather than stay in a session tmux picked.
+-- The client is resolved the way switch-client resolves it: the one that
+-- just opened the popup.
+local function remember_home()
+  if M.home ~= nil then return end
+  local fields = M.tmux({ "display-message", "-p", "#{client_name}\t#{session_id}" })
+  local client, session = fields:gsub("%s+$", ""):match("^(.+)\t(%$%d+)$")
+  M.home = {
+    client = client,
+    session = vim.env.TMUX_OIL_ON_QUIT ~= "detach" and session or nil,
+  }
+end
+
+local function leave_to_home()
+  local home = M.home
+  if M.jumped or not home or not home.client then return end
+  local function run(tail) return vim.system(M.argv(tail), { text = true }):wait() end
+  if home.session and run({ "has-session", "-t", home.session }).code == 0 then
+    local on = run({ "display-message", "-c", home.client, "-p", "#{session_id}" })
+    if on.code == 0 and (on.stdout or ""):gsub("%s+$", "") ~= home.session then
+      run({ "switch-client", "-c", home.client, "-t", home.session })
+    end
+  else
+    run({ "detach-client", "-t", home.client })
+  end
 end
 
 -- Usage footer: every agent's plan-quota rows in Pi's footer row format,
@@ -2685,6 +2717,10 @@ function M.start()
   vim.api.nvim_create_autocmd({ "BufWipeout", "VimLeavePre" }, {
     group = group, callback = M.cleanup,
   })
+  if not vim.env.TMUX_OIL_TEST_LUA then
+    remember_home()
+    vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = leave_to_home })
+  end
   vim.keymap.set("n", "<CR>", M.jump, { buffer = M.buf, silent = true })
   vim.api.nvim_buf_create_user_command(M.buf, "TmuxOilRefresh", M.refresh, { force = true })
   vim.api.nvim_buf_create_user_command(M.buf, "TmuxOilAcceptLive", M.accept_live, { force = true })

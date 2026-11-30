@@ -38,7 +38,9 @@ in {
     };
 
     shellAliases = {
-      ts = "tmux attach-session \\; display-popup -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E \"$HOME/.local/bin/tmux-oil\"";
+      # Opened from outside tmux, so quitting tmux-oil without picking a
+      # session detaches instead of leaving you in the one tmux attached.
+      ts = "tmux attach-session \\; display-popup -e TMUX_OIL_ON_QUIT=detach -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E \"$HOME/.local/bin/tmux-oil\"";
       claudeyolo = "claude --dangerously-skip-permissions";
       # agy has no --bypass-permissions; this is its auto-approve flag
       agy = "agy --dangerously-skip-permissions";

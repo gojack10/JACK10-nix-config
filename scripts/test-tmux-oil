@@ -2344,6 +2344,104 @@ LUA
     'PASS current-session cursor targets non-first row in outside attach and inside binding popups'
 }
 
+run_quit_case() {
+  TMUX_BIN=$(command -v tmux)
+  launcher=${TMUX_OIL_LAUNCHER_UNDER_TEST:-$PWD/scripts/tmux-oil}
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tmux-oil-quit.XXXXXX")
+  sockets=
+  cleanup_quit() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    for sock in $sockets; do
+      path=$("$TMUX_BIN" -L "$sock" -f /dev/null display-message -p '#{socket_path}' 2>/dev/null)
+      "$TMUX_BIN" -L "$sock" -f /dev/null kill-server >/dev/null 2>&1
+      [ -z "$path" ] || rm -f "$path"
+    done
+    rm -rf "$tmp"
+    exit "$status"
+  }
+  trap cleanup_quit EXIT
+  trap 'exit 1' HUP INT TERM
+
+  # The launcher execs nvim, so the wrapper's PID is the editor's PID.
+  cat >"$tmp/wrapper" <<'SH'
+#!/bin/sh
+printf '%s\n' "$$" >"$TMUX_OIL_PID_FILE"
+exec "$TMUX_OIL_LAUNCHER_UNDER_TEST"
+SH
+  chmod 700 "$tmp/wrapper"
+
+  # quit_context NAME ON_QUIT EXPECT_CLIENT EXPECT_SESSIONS KEYS...
+  # A client attached to beta opens the menu (with TMUX_OIL_ON_QUIT=ON_QUIT
+  # when set, as prefix+x and ts do), types each KEYS chunk, and once the
+  # editor exits reports the client's session, or "detached".
+  quit_context() {
+    name=$1 on_quit=$2 expect_client=$3 expect_sessions=$4
+    shift 4
+    sock="tmux-oil-quit-$name-$$-$(date +%s)"
+    sockets="$sockets $sock"
+    "$TMUX_BIN" -L "$sock" -f /dev/null new-session -d -s alpha 'sleep 120'
+    "$TMUX_BIN" -L "$sock" -f /dev/null new-session -d -s beta 'sleep 120'
+    pidfile="$tmp/$name.pid"
+    popup_command="env TMUX_OIL_LAUNCHER_UNDER_TEST=$launcher TMUX_OIL_PID_FILE=$pidfile $tmp/wrapper"
+    set +e
+    (
+      attempts=0
+      while [ ! -s "$pidfile" ] && [ "$attempts" -lt 100 ]; do
+        sleep .05; attempts=$((attempts + 1))
+      done
+      sleep 1
+      for chunk in "$@"; do printf '%b' "$chunk"; sleep .5; done
+      pid=$(cat "$pidfile" 2>/dev/null)
+      attempts=0
+      while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$attempts" -lt 100 ]; do
+        sleep .05; attempts=$((attempts + 1))
+      done
+      if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "${pid:-unknown}" >"$tmp/$name.alive"
+      fi
+      sleep .2
+      "$TMUX_BIN" -L "$sock" -f /dev/null list-clients -F '#{session_name}' >"$tmp/$name.client"
+      printf '\002d'
+    ) | if [ -n "$on_quit" ]; then
+      env -u TMUX -u TMUX_PANE TERM=xterm-256color script -q /dev/null \
+        "$TMUX_BIN" -L "$sock" -f /dev/null attach-session -t beta \
+        \; display-popup -e "TMUX_OIL_ON_QUIT=$on_quit" -B -w 80% -h 80% -E "$popup_command" >/dev/null 2>&1
+    else
+      env -u TMUX -u TMUX_PANE TERM=xterm-256color script -q /dev/null \
+        "$TMUX_BIN" -L "$sock" -f /dev/null attach-session -t beta \
+        \; display-popup -B -w 80% -h 80% -E "$popup_command" >/dev/null 2>&1
+    fi
+    set -e
+    if [ -f "$tmp/$name.alive" ]; then
+      leaked=$(cat "$tmp/$name.alive")
+      [ "$leaked" = unknown ] || kill "$leaked" 2>/dev/null || true
+      printf 'quit %s: the editor (pid %s) did not exit\n' "$name" "$leaked" >&2
+      return 1
+    fi
+    got=$(cat "$tmp/$name.client" 2>/dev/null || true)
+    [ -n "$got" ] || got=detached
+    [ "$got" = "$expect_client" ] || {
+      printf 'quit %s: client is %s, expected %s\n' "$name" "$got" "$expect_client" >&2
+      return 1
+    }
+    sessions=$("$TMUX_BIN" -L "$sock" -f /dev/null list-sessions -F '#{session_name}' | tr '\n' ' ')
+    [ "$sessions" = "$expect_sessions " ] || {
+      printf 'quit %s: sessions are "%s", expected "%s"\n' "$name" "$sessions" "$expect_sessions" >&2
+      return 1
+    }
+    printf 'quit_context=%s client=%s sessions=%s\n' "$name" "$got" "$sessions"
+  }
+
+  quit_context detach-quit detach detached 'alpha beta' ':q\r'
+  quit_context detach-jump detach alpha 'alpha beta' 'k\r'
+  quit_context home-quit '' beta 'alpha beta' ':q\r'
+  quit_context home-jump '' alpha 'alpha beta' 'k\r'
+  quit_context home-deleted '' detached 'alpha' 'dd' ':w\r' ':q\r'
+  printf '%s\n' \
+    'PASS quit returns to a live home session, detaches without one, and <CR> still jumps'
+}
+
 if [ "$#" -eq 0 ]; then set -- all; fi
 
 if [ "${1-}" = native ] && [ "$#" -eq 1 ]; then
@@ -2361,6 +2459,7 @@ if [ "${1-}" = all ] && [ "$#" -eq 1 ]; then
   "$0" tree
   "$0" popup-open
   "$0" current-cursor
+  "$0" quit
   for scenario in \
     adjacent-new refresh-adjacent-new trace-a trace-b compatible-rename equal-rename \
     trace-c external-delete-edited local-delete-live-renamed already-deleted-local \
@@ -2396,6 +2495,11 @@ fi
 
 if [ "${1-}" = current-cursor ] && [ "$#" -eq 1 ]; then
   run_current_cursor_case
+  exit
+fi
+
+if [ "${1-}" = quit ] && [ "$#" -eq 1 ]; then
+  run_quit_case
   exit
 fi
 
@@ -2451,7 +2555,7 @@ if [ "${1-}" = apply ] && [ "$#" -eq 1 ]; then
 fi
 
 if [ "${1-}" != state ] || [ "$#" -ne 1 ]; then
-  printf 'usage: %s state|native|noop-x|apply|reconcile CASE|order|ui|popup-open|current-cursor|all\n' "$0" >&2
+  printf 'usage: %s state|native|noop-x|apply|reconcile CASE|order|ui|popup-open|current-cursor|quit|all\n' "$0" >&2
   exit 2
 fi
 

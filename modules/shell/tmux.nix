@@ -8,6 +8,81 @@ let
     exec ${config.programs.tmux.package}/bin/tmux paste-buffer -p -t "$1"
   '';
 
+  # Smart prefix+Space layout switcher: equalize uneven panes in their current
+  # orientation first; once symmetrical, rotate cleanly (even-horizontal <->
+  # even-vertical for 2 panes; even-horizontal -> even-vertical -> tiled for
+  # 3+ panes), skipping tmux's off-center main-* and mirrored presets.
+  smartLayout = pkgs.writeShellScript "tmux-smart-layout" ''
+    set -euo pipefail
+    tmux=${config.programs.tmux.package}/bin/tmux
+    win="$1"
+
+    read -r panes zoomed border_status < <("$tmux" display-message -p -t "$win" '#{window_panes} #{window_zoomed_flag} #{pane-border-status}')
+    [ "$panes" -ge 2 ] || exit 0
+
+    if [ "$zoomed" = "1" ]; then
+      "$tmux" resize-pane -Z -t "$win"
+    fi
+
+    # With pane-border-status on top/bottom, a fresh split-window -v on an even
+    # window height leaves the two panes differing by 2 rows; treat that as even
+    # so prefix+Space rotates immediately instead of nudging by 1 row.
+    v_tol=1
+    case "$border_status" in
+      top|bottom) v_tol=2 ;;
+    esac
+
+    action=$("$tmux" list-panes -t "$win" -F '#{pane_left} #{pane_top} #{pane_width} #{pane_height}' | awk -v v_tol="$v_tol" '
+      NR == 1 {
+        min_x = max_x = $1
+        min_y = max_y = $2
+        min_w = max_w = $3
+        min_h = max_h = $4
+      }
+      {
+        if ($1 < min_x) min_x = $1
+        if ($1 > max_x) max_x = $1
+        if ($2 < min_y) min_y = $2
+        if ($2 > max_y) max_y = $2
+        if ($3 < min_w) min_w = $3
+        if ($3 > max_w) max_w = $3
+        if ($4 < min_h) min_h = $4
+        if ($4 > max_h) max_h = $4
+        n++
+      }
+      END {
+        if (n < 2) {
+          print "none"
+        } else if (min_y == max_y && min_h == max_h) {
+          if (max_w - min_w > 1) print "even-horizontal"
+          else print "even-vertical"
+        } else if (min_x == max_x && min_w == max_w) {
+          if (max_h - min_h > v_tol) print "even-vertical"
+          else if (n == 2) print "even-horizontal"
+          else print "tiled"
+        } else {
+          print "tiled-or-h"
+        }
+      }
+    ')
+
+    case "$action" in
+      none)
+        ;;
+      even-horizontal|even-vertical|tiled)
+        "$tmux" select-layout -t "$win" "$action"
+        ;;
+      tiled-or-h)
+        before=$("$tmux" display-message -p -t "$win" '#{window_layout}')
+        "$tmux" select-layout -t "$win" tiled
+        after=$("$tmux" display-message -p -t "$win" '#{window_layout}')
+        if [ "$after" = "$before" ]; then
+          "$tmux" select-layout -t "$win" even-horizontal
+        fi
+        ;;
+    esac
+  '';
+
   # tmux-resurrect does not save session options, so tmux-oil's @oil_group
   # tags are carried across server restarts by session name.
   oilGroupsFile = ''"''${XDG_STATE_HOME:-$HOME/.local/state}/tmux-oil/groups.tsv"'';
@@ -160,6 +235,8 @@ in {
       bind c new-window -c "#{pane_current_path}"
       # Rejoin a pane broken out with prefix+! into the previous window.
       bind @ join-pane -h -t ':!'
+      # Smart layout: center uneven panes first, then rotate/cycle without main-* presets.
+      bind Space run-shell '${smartLayout} "#{window_id}"'
 
       # Quick actions
       # NOTE: ~/.config/tmux/tmux.conf is a symlink to the Nix store —

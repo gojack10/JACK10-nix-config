@@ -28,21 +28,45 @@ let watch = arguments.contains("--watch") || (terminal && !arguments.contains("-
 let screen = terminal && watch && !json
 let keyboard = screen && isatty(STDIN_FILENO) != 0
 var savedTermios = termios()
-let savedFlags = fcntl(STDIN_FILENO, F_GETFL)
 let hasTermios = keyboard && tcgetattr(STDIN_FILENO, &savedTermios) == 0
 if hasTermios {
+    // VMIN=0/VTIME=0 makes key reads return at once without O_NONBLOCK. On a
+    // terminal, stdin and stdout share one open file, so O_NONBLOCK on stdin
+    // would also make stdout writes fail with EAGAIN when the terminal lags.
     var settings = savedTermios
     settings.c_lflag &= ~tcflag_t(ICANON | ECHO)
+    withUnsafeMutableBytes(of: &settings.c_cc) { characters in
+        characters[Int(VMIN)] = 0
+        characters[Int(VTIME)] = 0
+    }
     tcsetattr(STDIN_FILENO, TCSANOW, &settings)
-    _ = fcntl(STDIN_FILENO, F_SETFL, savedFlags | O_NONBLOCK)
 }
 
-func write(_ string: String) { FileHandle.standardOutput.write(Data(string.utf8)) }
-func restore() {
-    if hasTermios {
-        tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
-        _ = fcntl(STDIN_FILENO, F_SETFL, savedFlags)
+// Write everything, waiting out a full terminal buffer. The terminal may
+// still be non-blocking if another program left it that way.
+func writeAll(_ data: Data) {
+    data.withUnsafeBytes { buffer in
+        guard var pointer = buffer.baseAddress else { return }
+        var remaining = buffer.count
+        while remaining > 0 {
+            let written = Darwin.write(STDOUT_FILENO, pointer, remaining)
+            if written > 0 {
+                pointer += written
+                remaining -= written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else if written < 0 && errno == EAGAIN {
+                var output = pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&output, 1, -1)
+            } else {
+                return
+            }
+        }
     }
+}
+func write(_ string: String) { writeAll(Data(string.utf8)) }
+func restore() {
+    if hasTermios { tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios) }
     if screen { write("\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l") }
 }
 func render(_ piece: Piece) -> String {
@@ -98,7 +122,7 @@ do {
             let readings = gpu.sample()
             let snapshot = try Snapshot(full: true, shaderCores: readings.cores, bandwidth: readings.bandwidth)
             if json {
-                FileHandle.standardOutput.write(snapshot.data)
+                writeAll(snapshot.data)
                 write("\n")
             } else {
                 rows = dashboard(snapshot)

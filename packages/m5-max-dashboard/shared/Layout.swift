@@ -1,6 +1,8 @@
 import Foundation
 
-enum Tone { case plain, muted, success, warning, urgent, heading }
+// Each tone is the color the menu popover gives the same text: primary,
+// secondary, semibold, or one of its system accent colors.
+enum Tone { case plain, muted, heading, green, yellow, orange, red, blue }
 struct Piece {
     let text: String
     var tone: Tone = .plain
@@ -11,9 +13,16 @@ struct Section {
     let rows: [Row]
 }
 
+// The popover's level indicators turn yellow at 50 and red at 80, inclusive.
 func level(_ percent: Double?) -> Tone {
     guard let percent else { return .plain }
-    return percent <= 50 ? .success : percent <= 80 ? .warning : .urgent
+    return percent < 50 ? .green : percent < 80 ? .yellow : .red
+}
+
+// The popover's temperatureColor.
+func temperatureTone(_ value: Double?) -> Tone {
+    guard let value, value.isFinite else { return .muted }
+    return value < 70 ? .green : value < 85 ? .orange : .red
 }
 
 private let textLabelWidth = 20
@@ -22,25 +31,29 @@ private let textValueWidth = 9
 
 private func metricRow(_ label: String, _ value: String, unit: String = "",
                        percent: Double? = nil, bar: Bool = false, neutral: Bool = false,
-                       detail: String = "") -> Row {
-    var result = [Piece(text: "  " + rightPad(label, textLabelWidth))]
+                       child: Bool = false, detail: String = "") -> Row {
+    var result = [Piece(text: "  " + rightPad(label, textLabelWidth), tone: child ? .muted : .plain)]
     if bar {
         let filled = percent.map { Int((min(100, max(0, $0)) / 10).rounded()) } ?? 0
-        result.append(Piece(text: String(repeating: "█", count: filled)
-                            + String(repeating: percent == nil ? "-" : "░", count: 10 - filled),
-                            tone: neutral ? .plain : level(percent)))
+        result.append(Piece(text: String(repeating: "█", count: filled), tone: neutral ? .blue : level(percent)))
+        result.append(Piece(text: String(repeating: percent == nil ? "-" : "░", count: 10 - filled), tone: .muted))
         result.append(Piece(text: String(repeating: " ", count: textBarWidth - 10)))
     } else {
         result.append(Piece(text: String(repeating: " ", count: textBarWidth)))
     }
-    result.append(Piece(text: leftPad(value, textValueWidth) + " " + rightPad(unit, 6) + detail))
+    result.append(Piece(text: leftPad(value, textValueWidth) + " "))
+    result.append(Piece(text: rightPad(unit, 6) + detail, tone: .muted))
     return result
 }
 
-private func tableRow(_ label: String, _ values: [String], header: Bool = false) -> Row {
-    [Piece(text: "  " + rightPad(label, textLabelWidth) + String(repeating: " ", count: textBarWidth)
-           + values.map { leftPad($0, textValueWidth) }.joined(separator: "  "),
-           tone: header ? .muted : .plain)]
+private func tableRow(_ label: String, _ values: [String], header: Bool = false, tones: [Tone] = []) -> Row {
+    let tone: Tone = header ? .muted : .plain
+    var row = [Piece(text: "  " + rightPad(label, textLabelWidth) + String(repeating: " ", count: textBarWidth), tone: tone)]
+    for (index, value) in values.enumerated() {
+        row.append(Piece(text: (index > 0 ? "  " : "") + leftPad(value, textValueWidth),
+                         tone: index < tones.count ? tones[index] : tone))
+    }
+    return row
 }
 
 private func coreSection(_ group: CoreGroup) -> Section {
@@ -72,7 +85,7 @@ private func coreSection(_ group: CoreGroup) -> Section {
         }
         rows.append(pieces)
     }
-    if let status = group.status { rows.append([Piece(text: "  " + status, tone: .warning)]) }
+    if let status = group.status { rows.append([Piece(text: "  " + status, tone: .orange)]) }
     return Section(title: group.title, rows: rows)
 }
 
@@ -105,7 +118,8 @@ func sections(_ snapshot: Snapshot) -> [Section] {
         [Piece(text: "  Bandwidth scale | 0-\(fixed(bandwidth.scale, places: 0)) GB/s", tone: .muted)]
     ]
     if bandwidth.status != "Live" {
-        gpuRows.append([Piece(text: "  Bandwidth " + bandwidth.status.lowercased(), tone: .warning)])
+        gpuRows.append([Piece(text: "  Bandwidth ", tone: .muted),
+                        Piece(text: bandwidth.status.lowercased(), tone: .orange)])
     }
     let gpu = Section(title: "GPU | \(clean(snapshot.text("gpu.model"))) | \(fixed(n("gpu.core_count"), places: 0)) cores", rows: gpuRows)
     let cpu = Section(title: "CPU | \(fixed(n("cpu.count"), places: 0)) cores", rows: [
@@ -121,7 +135,7 @@ func sections(_ snapshot: Snapshot) -> [Section] {
                          ("Inactive", "inactive_gb"), ("Speculative", "speculative_gb"),
                          ("Purgeable", "purgeable_gb"), ("Compressor", "compressor_gb"),
                          ("Reclaimable (est.)", "reclaimable_gb")] {
-        memoryRows.append(metricRow(label, gib("memory." + key), unit: "GiB"))
+        memoryRows.append(metricRow(label, gib("memory." + key), unit: "GiB", child: label.hasPrefix(" ")))
     }
     let memory = Section(title: "MEMORY | " + total, rows: memoryRows)
     let ssd = Section(title: "SSD | internal", rows: [
@@ -137,13 +151,15 @@ func sections(_ snapshot: Snapshot) -> [Section] {
                   detail: share("swap.used_mb", of: "swap.total_mb"))
     ])
     let pressure = snapshot.text("memory_pressure")
-    let pressureTone: Tone = pressure == "OK" ? .success : pressure == "MODERATE" ? .warning : pressure == "CRITICAL" ? .urgent : .plain
+    let pressureTone: Tone = pressure == "OK" ? .green : pressure == "MODERATE" ? .yellow : pressure == "CRITICAL" ? .red : .plain
     let pressureSection = Section(title: "PRESSURE", rows: [[Piece(text: "  " + pressure, tone: pressureTone)]])
     var thermalRows = [tableRow("Sensor", ["Current", "Peak", "Sensors"], header: true)]
     for (label, key) in [("CPU", "cpu"), ("GPU", "gpu"), ("Memory", "mem"), ("SoC", "soc")] {
         let current = key == "soc" ? n("thermals.soc") : n("thermals.\(key)_max")
         let count = key == "soc" ? (current == nil ? nil : 1) : n("thermals.\(key)_count")
-        thermalRows.append(tableRow(label, [fixed(current), fixed(n("thermals.\(key)_peak")), fixed(count, places: 0)]))
+        let peak = n("thermals.\(key)_peak")
+        thermalRows.append(tableRow(label, [fixed(current), fixed(peak), fixed(count, places: 0)],
+                                    tones: [temperatureTone(current), temperatureTone(peak), .plain]))
     }
     let thermal = Section(title: "THERMALS | °C | peaks since launch", rows: thermalRows)
     let fanCount = Int(n("fans.count") ?? 0)
@@ -186,8 +202,8 @@ private func processSection(_ title: String, _ processes: [[String: Any]]?, valu
 func dashboard(_ snapshot: Snapshot) -> [Row] {
     let formatter = DateFormatter()
     formatter.dateFormat = "HH:mm:ss"
-    let header = "M5 MAX | \(snapshot.text("cpu.model")) | Uptime \(snapshot.uptime) | \(formatter.string(from: snapshot.sampledAt))"
-    var rows: [Row] = [[Piece(text: header, tone: .heading)], []]
+    let header = " | \(snapshot.text("cpu.model")) | Uptime \(snapshot.uptime) | \(formatter.string(from: snapshot.sampledAt))"
+    var rows: [Row] = [[Piece(text: "M5 MAX", tone: .heading), Piece(text: header, tone: .muted)], []]
     for section in sections(snapshot) {
         rows.append([Piece(text: section.title, tone: .heading)])
         rows += section.rows

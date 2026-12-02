@@ -22,7 +22,7 @@ $(BUILD)/charge_limit.o: native/charge_limit.m native/metrics.h | $(BUILD)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 
 $(BUILD)/m5-max-dashboard: $(SHARED) cli/main.swift $(NATIVE)
-	$(SWIFTC) $(SWIFTFLAGS) $(SHARED) cli/main.swift $(NATIVE) $(FRAMEWORKS) -o $@
+	$(SWIFTC) $(SWIFTFLAGS) $(SHARED) cli/main.swift $(NATIVE) $(FRAMEWORKS) -framework AppKit -o $@
 
 $(BUILD)/m5-max-dashboard-menu: $(SHARED) $(MENU) $(NATIVE)
 	$(SWIFTC) $(SWIFTFLAGS) $(SHARED) $(MENU) $(NATIVE) $(FRAMEWORKS) -framework AppKit -framework SwiftUI -o $@

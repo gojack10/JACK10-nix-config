@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Darwin
 
 let arguments = Set(CommandLine.arguments.dropFirst())
@@ -27,6 +27,27 @@ let terminal = isatty(STDOUT_FILENO) != 0 && ProcessInfo.processInfo.environment
 let watch = arguments.contains("--watch") || (terminal && !arguments.contains("--once") && !json)
 let screen = terminal && watch && !json
 let keyboard = screen && isatty(STDIN_FILENO) != 0
+
+// Accent colors are the popover's own system colors, resolved for the system
+// appearance the popover follows and sent as 24-bit color. Primary text keeps
+// the terminal's foreground and secondary text is dim.
+let accents: [Tone: String] = {
+    guard terminal else { return [:] }
+    let dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+    let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    let name: NSAppearance.Name = dark ? (contrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
+                                       : (contrast ? .accessibilityHighContrastAqua : .aqua)
+    var codes: [Tone: String] = [:]
+    NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+        for (tone, color) in [(Tone.green, NSColor.systemGreen), (.yellow, .systemYellow), (.orange, .systemOrange),
+                              (.red, .systemRed), (.blue, .systemBlue)] {
+            guard let rgb = color.usingColorSpace(.sRGB) else { continue }
+            codes[tone] = "38;2;" + [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
+                .map { String(Int(($0 * 255).rounded())) }.joined(separator: ";")
+        }
+    }
+    return codes
+}()
 var savedTermios = termios()
 let hasTermios = keyboard && tcgetattr(STDIN_FILENO, &savedTermios) == 0
 if hasTermios {
@@ -70,15 +91,15 @@ func restore() {
     if screen { write("\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l") }
 }
 func render(_ piece: Piece) -> String {
-    guard terminal else { return piece.text }
+    guard terminal, !piece.text.isEmpty else { return piece.text }
     let style: String
     switch piece.tone {
     case .plain: return piece.text
     case .muted: style = "2"
-    case .success: style = "32"
-    case .warning: style = "33"
-    case .urgent: style = "31"
-    case .heading: style = "1;37"
+    case .heading: style = "1"
+    case .green, .yellow, .orange, .red, .blue:
+        guard let code = accents[piece.tone] else { return piece.text }
+        style = code
     }
     return "\u{1b}[\(style)m\(piece.text)\u{1b}[0m"
 }

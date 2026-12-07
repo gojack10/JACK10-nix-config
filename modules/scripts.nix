@@ -5,6 +5,12 @@ let
   # The tmux build: a GitHub source names its owner/repo@commit (Jack's fork).
   tmuxSource = lib.optionalString (tmux.src ? owner && tmux.src ? rev)
     " ${tmux.src.owner}/${tmux.src.repo}@${lib.substring 0 7 tmux.src.rev}";
+  # Reads every agent's plan quota for tmux-oil's footer. tmux-oil runs it in
+  # the background; Claude Code's status line runs the ~/.local/bin copy. It
+  # loads Pi's TypeScript refresh module, which needs Node's type stripping.
+  agentQuotaRefresh = pkgs.writeShellScript "agent-quota-refresh" ''
+    exec ${pkgs.nodejs_24 or pkgs.nodejs}/bin/node ${../scripts/agent-quota-refresh} "$@"
+  '';
   tmuxOil = pkgs.writeShellApplication {
     name = "tmux-oil";
     runtimeInputs = [ tmux pkgs.neovim ];
@@ -13,6 +19,7 @@ let
     text = ''
       export TMUX_OIL_SHARED_CONFIG=${./editor/files/shared.lua}
       export TMUX_OIL_TREE_MENU_CONFIG=${./editor/files/tree-menu-specific.lua}
+      export TMUX_OIL_QUOTA_REFRESH=${agentQuotaRefresh}
       export TMUX_OIL_BUILD='${configSource} - tmux ${tmux.version}${tmuxSource}'
     '' + builtins.readFile ../scripts/tmux-oil;
   };
@@ -94,6 +101,12 @@ in {
 
   home.file.".local/bin/tmux-oil" = {
     source = "${tmuxOil}/bin/tmux-oil";
+    executable = true;
+    force = true;
+  };
+
+  home.file.".local/bin/agent-quota-refresh" = {
+    source = agentQuotaRefresh;
     executable = true;
     force = true;
   };

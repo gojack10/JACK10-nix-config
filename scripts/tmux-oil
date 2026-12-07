@@ -2186,14 +2186,20 @@ local function leave_to_home()
 end
 
 -- Usage footer: every agent's plan-quota rows in Pi's footer row format,
--- pinned in a split under the sessions. This nvim reads the reading each
--- agent already saves and redraws once a second, so the footer is part of
--- the first frame:
+-- pinned in a split under the sessions. This nvim reads the saved readings
+-- and redraws once a second, so the footer is part of the first frame:
 -- - CODEX: ~/.pi/agent/codex-usage-state.json, pooled per plan the way Pi's
 --   quotaBuckets does (extensions/codex-quota-extension/store.ts).
--- - CLAUDE: the /usage answer Claude Code saves in ~/.claude.json.
--- - GEMINI: the reading agy's status line saves (~/.gemini/hooks/tmux-status.mjs).
+-- - CLAUDE: Anthropic's usage answer in ~/.claude/tmux-status/usage.json.
+-- - GEMINI: agy's quota in ~/.gemini/tmux-status/quota.json.
 -- - ROOM: one row per plan; weekly balance at 10%/day and 5H vs even pace.
+-- Open agent chats keep those files current. This nvim also asks
+-- agent-quota-refresh, in the background, to read again any reading that is
+-- REFRESH_MS old, so the footer stays current with no chat open; a refreshed
+-- reading shows on the next redraw. A reading over STALE_MS old has not been
+-- refreshed yet (the menu just opened), or could not be (offline, a login
+-- expired): its rows say how old it is in place of their countdowns, and its
+-- ROOM balances lose their colour.
 -- A centred title and build line sit above the grid: $TMUX_OIL_BUILD (the
 -- config and tmux revisions Nix built this from) and this nvim's version.
 -- Ctrl-W j or a click moves into the split to select and yank its text; it
@@ -2210,6 +2216,12 @@ end
 local usage = {}
 M.usage = usage
 local DIM, TEXT = "TmuxOilQuotaDim", "TmuxOilMeta"
+local REFRESH_MS, STALE_MS = 60000, 180000
+
+local function now_ms()
+  local seconds, microseconds = vim.uv.gettimeofday()
+  return seconds * 1000 + math.floor(microseconds / 1000)
+end
 
 local function read_json(path)
   local file = io.open(path, "rb")
@@ -2263,16 +2275,24 @@ local function quota_row(label, remaining, inferred, suffix)
   }
 end
 
+-- A stale reading says how old it is where its countdown (`suffix`) would
+-- be, padded to that width so the grid holds still when a refresh lands.
+local function as_of(fetched_at, now, suffix, note)
+  if not fetched_at or now - fetched_at <= STALE_MS then return nil end
+  local age = "AS OF " .. countdown(math.floor((now - fetched_at) / 60000) * 60000) .. " AGO" .. (note or "")
+  return age .. string.rep(" ", #suffix - #age)
+end
+
 local WINDOW_MS = { ["5H"] = 5 * 3600000, WEEK = 7 * 86400000 }
 
 -- Same units for a single window or a pool: fraction of quota left and
 -- fraction of account-window time left, averaged over the same members.
-local function room_window(agent, kind, remaining, time_left, scope)
+local function room_window(agent, kind, remaining, time_left, scope, stale)
   local balance = time_left and (100 * remaining - math.min(1, time_left) * (kind == "WEEK" and 70 or 100))
   local text, color = remaining == 1 and "FULL" or "?", DIM
   if balance then
     text = balance == 0 and "0.00%" or string.format("%+.2f%%", balance)
-    color = balance < 0 and "TmuxOilRed" or balance <= 1 and "TmuxOilYellow" or "TmuxOilGreen"
+    color = stale and DIM or balance < 0 and "TmuxOilRed" or balance <= 1 and "TmuxOilYellow" or "TmuxOilGreen"
   end
   local plan = scope and agent .. " " .. scope or agent
   return { plan = plan, kind = kind, text = text, color = color }
@@ -2282,6 +2302,9 @@ end
 -- remaining is the members' average; refills are summed per reset time.
 local function codex_rows(now, windows)
   local state, rows = read_json(vim.env.HOME .. "/.pi/agent/codex-usage-state.json"), {}
+  for _, account in ipairs(state and state.accounts or {}) do
+    usage.fetched.codex = math.min(usage.fetched.codex or math.huge, account.fetchedAt or 0)
+  end
   for _, bucket in ipairs({ "PLUS", "PRO" }) do
     local members = {}
     for _, account in ipairs(state and state.accounts or {}) do
@@ -2292,7 +2315,7 @@ local function codex_rows(now, windows)
     end
     for _, minutes in ipairs({ 300, 10080 }) do
       local remaining, samples, refills, verifying, blocked = 0, 0, {}, false, true
-      local time_left, unknown_time = 0, false
+      local time_left, unknown_time, fetched_at = 0, false, math.huge
       for _, account in ipairs(members) do
         local own, exhausted = nil, false
         for _, window in ipairs(account.windows or {}) do
@@ -2304,6 +2327,7 @@ local function codex_rows(now, windows)
         end
         if own then
           samples, remaining = samples + 1, remaining + 100 - own.pctUsed
+          fetched_at = math.min(fetched_at, account.fetchedAt or 0)
           blocked = blocked and exhausted
           if own.pctUsed == 0 then
             time_left = time_left + 1 -- an untouched allowance has a full window to spend
@@ -2331,34 +2355,35 @@ local function codex_rows(now, windows)
         local suffix = table.concat(schedule, " ")
         if suffix == "" and verifying then suffix = "RESETS ?" end
         if blocked then suffix = suffix == "" and "BLOCKED" or suffix .. " BLOCKED" end
+        local stale = as_of(fetched_at, now, suffix, blocked and " BLOCKED")
+        suffix = stale or suffix
         local window = minutes == 300 and "5H" or "WEEK"
         rows[#rows + 1] = quota_row(string.format("CODEX %-4s %s", bucket, window), remaining / samples,
           false, suffix ~= "" and "   " .. suffix or "")
         windows[#windows + 1] = room_window("CODEX", window, remaining / (samples * 100),
-          not unknown_time and at[1] and time_left / samples, bucket)
+          not unknown_time and at[1] and time_left / samples, bucket, stale)
       end
     end
   end
   return rows
 end
 
--- A passed reset reads ~100% until a fresh reading; past ten minutes old the
--- row says how old it is.
+-- A passed reset reads ~100% until a fresh reading.
 local function reading_row(agent, label, kind, used, reset_at, fetched_at, now, windows, scope)
   local reset = reset_at ~= nil and reset_at <= now
   local remaining = reset and 100 or 100 - used
-  local suffix = (reset_at and reset_at > now) and "   RESETS " .. countdown(reset_at - now) or ""
-  if fetched_at and now - fetched_at > 600000 then
-    suffix = suffix .. "   AS OF " .. countdown(math.floor((now - fetched_at) / 60000) * 60000) .. " AGO"
-  end
+  local suffix = (reset_at and reset_at > now) and "RESETS " .. countdown(reset_at - now) or ""
+  local stale = as_of(fetched_at, now, suffix)
+  suffix = stale or suffix
   windows[#windows + 1] = room_window(agent, kind, remaining / 100,
-    reset_at and not reset and (reset_at - now) / WINDOW_MS[kind], scope)
-  return quota_row(label, remaining, reset, suffix)
+    reset_at and not reset and (reset_at - now) / WINDOW_MS[kind], scope, stale)
+  return quota_row(label, remaining, reset, suffix ~= "" and "   " .. suffix or "")
 end
 
 local function claude_rows(now, windows)
-  local saved = (read_json(vim.env.HOME .. "/.claude.json") or {}).cachedUsageUtilization or {}
+  local saved = read_json(vim.env.HOME .. "/.claude/tmux-status/usage.json") or {}
   local limits, rows = (saved.utilization or {}).limits or {}, {}
+  usage.fetched.claude = saved.fetchedAtMs
   for _, kind in ipairs({ "session", "weekly_all", "weekly_scoped" }) do
     for _, limit in ipairs(limits) do
       local model = ((limit.scope or {}).model or {}).display_name
@@ -2377,6 +2402,7 @@ end
 -- An untouched window's reset time slides with the clock, so it has none.
 local function gemini_rows(now, windows)
   local saved, rows = read_json(vim.env.HOME .. "/.gemini/tmux-status/quota.json") or {}, {}
+  usage.fetched.gemini = saved.fetchedAt
   for _, window in ipairs({ { "5H", "gemini-5h" }, { "WEEK", "gemini-weekly" } }) do
     local bucket = (saved.quota or {})[window[2]] or {}
     local fraction = bucket.remaining_fraction
@@ -2418,6 +2444,7 @@ local function align_labels(groups)
 end
 
 local function usage_groups(now)
+  usage.fetched = {} -- when each agent's oldest reading was taken, for usage_refresh
   local windows = {}
   local groups = {}
   for _, rows in ipairs({ codex_rows(now, windows), claude_rows(now, windows), gemini_rows(now, windows) }) do
@@ -2532,8 +2559,7 @@ local function usage_draw()
   if usage.quitting or not (M.win and vim.api.nvim_win_is_valid(M.win)) then return end
   -- Hold still under the cursor so a selection doesn't move while yanking.
   if usage.win and vim.api.nvim_get_current_win() == usage.win then return end
-  local seconds, microseconds = vim.uv.gettimeofday()
-  local groups = usage_groups(seconds * 1000 + math.floor(microseconds / 1000))
+  local groups = usage_groups(now_ms())
   if #groups == 0 then
     usage_clear_inline()
     return usage_close()
@@ -2603,8 +2629,28 @@ local function usage_draw()
   vim.wo[M.win].fillchars = "stl: ,stlnc: "
 end
 
+-- Ask for every reading that is REFRESH_MS old or missing, each at most once
+-- per REFRESH_MS. The refresher runs detached and saves what it reads; nothing
+-- here waits for it.
+local function usage_refresh()
+  local command, now, due = vim.env.TMUX_OIL_QUOTA_REFRESH, now_ms(), {}
+  if not command or command == "" then return end
+  usage.asked = usage.asked or {}
+  for _, agent in ipairs({ "codex", "claude", "gemini" }) do
+    if now - ((usage.fetched or {})[agent] or 0) >= REFRESH_MS and now - (usage.asked[agent] or 0) >= REFRESH_MS then
+      usage.asked[agent] = now
+      due[#due + 1] = agent
+    end
+  end
+  if #due > 0 then
+    vim.system(vim.list_extend({ command }, due), { detach = true, stdout = false, stderr = false })
+  end
+end
+
 local function usage_tick()
   local ok, err = pcall(usage_draw)
+  if not ok then M.last_usage_error = tostring(err) end
+  ok, err = pcall(usage_refresh)
   if not ok then M.last_usage_error = tostring(err) end
 end
 

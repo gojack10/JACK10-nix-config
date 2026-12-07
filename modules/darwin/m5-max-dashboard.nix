@@ -17,6 +17,9 @@ in lib.mkIf (hostname == "m5-max") {
     config = {
       Label = "com.jack.m5-max-dashboard.gpu";
       ProgramArguments = [ "${dashboard}/bin/m5-max-dashboard-gpu" ];
+      # Background timer throttling stretched the shader helper's sampling
+      # sleep until its rings wrapped: 20 of 28 captures lost under GPU load.
+      ProcessType = "Interactive";
       RunAtLoad = true;
       KeepAlive = { SuccessfulExit = false; };
       ExitTimeOut = 40;

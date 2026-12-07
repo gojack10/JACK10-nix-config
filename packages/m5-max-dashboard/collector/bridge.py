@@ -135,7 +135,7 @@ def collect(kind):
                                     held[index] = (value, captured)
                                 elif held[index] and captured - held[index][1] <= 5:
                                     values[index] = held[index][0]
-                            publish(key, {'values': values, 'timestamp': captured, 'window_ms': 20,
+                            publish(key, {'values': values, 'timestamp': captured, 'window_ms': 10,
                                           'status': 'live' if all(v is not None for v in values) else 'partial'})
                         else:
                             publish(key, controller_value(directory))

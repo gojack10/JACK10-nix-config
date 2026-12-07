@@ -1,4 +1,4 @@
-// Existing APS_USC capture route, limited to one 20 ms window per request.
+// Existing APS_USC capture route, limited to one 10 ms window per request.
 // Runs only in a fresh Apple profiling helper, never an existing process.
 #define nil ((id)0)
 #define NULL 0
@@ -88,7 +88,9 @@ static int dashboard_capture_shader(const char *output) {
         }
         unsigned ringCount = [source ringBufferNum];
         int captureError = ringCount == 40 ? 0 : 7;
-        usleep(20000);
+        // Each core's ring holds 1 MiB and a busy GPU fills about 27 KiB per ms.
+        // A ring that wraps reads back as unavailable, so leave room for a late wake.
+        usleep(10000);
         BOOL stopped = [group stopSampling];
         NSMutableArray *buffers = [NSMutableArray array];
         NSMutableArray *readable = [NSMutableArray array];

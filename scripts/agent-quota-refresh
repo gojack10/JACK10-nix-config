@@ -118,9 +118,10 @@ async function readClaude() {
 }
 
 async function readGemini() {
-	// A quota read must not be what updates agy under its running chats.
+	// A quota read must not be what updates agy under its running chats; agy
+	// honours only the value "true".
 	const answer = JSON.parse(await run("agy", ["usage", "--json"],
-		{ env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" } }));
+		{ env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" } }));
 	const quota = {};
 	for (const group of answer.command?.data?.groups ?? []) {
 		for (const bucket of group.buckets ?? []) {

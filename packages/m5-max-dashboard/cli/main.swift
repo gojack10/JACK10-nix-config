@@ -133,6 +133,17 @@ do {
     // percentage masquerading as now.
     _ = try Snapshot(full: true)
     Thread.sleep(forTimeInterval: 1)
+    // The bridge samples only while asked, so its reply to the request above
+    // predates it. Wait for readings taken since, unless the bridge is down.
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline {
+        gpu.refresh()
+        let readings = gpu.sample()
+        let waiting = ["Starting", "Stale"]
+        guard waiting.contains(where: { readings.cores.status.hasPrefix($0) })
+                || waiting.contains(readings.bandwidth.status) else { break }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
     var nextSample = Date.distantPast
     var rows: [Row] = []
     var vertical = 0, horizontal = 0

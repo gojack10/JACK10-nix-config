@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -22,6 +23,9 @@ DEMAND = threading.Event()
 LAST_REQUEST = 0.0
 STATE = {'core': {'status': 'starting'}, 'controller': {'status': 'starting'}}
 SOURCE = 'IOReport / AMC / PRIM GFX DCS'
+# Helper state lives for the whole service run. /private/tmp is swept of files
+# older than 48 hours, which removed the decoder's catalog two days after start.
+STATE_DIRECTORY = Path.home() / 'Library/Caches/m5-max-dashboard'
 
 
 def publish(key, value):
@@ -54,9 +58,12 @@ def shader_value(profile):
 def decode_shader(directory):
     for path in directory.glob('profile-*.json'):
         path.unlink()
-    subprocess.run([str(ROOT / 'shader-decode'), str(directory / 'catalog.json'),
-                    str(directory / 'capture'), str(directory), '0', '--throughput'],
-                   capture_output=True, timeout=15)
+    decoder = subprocess.run([str(ROOT / 'shader-decode'), str(directory / 'catalog.json'),
+                              str(directory / 'capture'), str(directory), '0', '--throughput'],
+                             capture_output=True, timeout=15)
+    # 1 marks individual rings that failed to parse; anything else decoded nothing.
+    if decoder.returncode not in (0, 1):
+        raise RuntimeError(f'Shader decoder failed ({decoder.returncode})')
     readable = json.loads((directory / 'capture' / 'capture.json').read_text())['readable']
     values = []
     for index in range(40):
@@ -102,9 +109,10 @@ def wait_for_request():
 
 def collect(kind):
     key = 'core' if kind == 'shader' else 'controller'
+    held = [None] * 40
     while not STOP.is_set():
         try:
-            with tempfile.TemporaryDirectory(prefix='m5-gpu-' + kind + '-', dir='/private/tmp') as tmp:
+            with tempfile.TemporaryDirectory(prefix=kind + '-', dir=STATE_DIRECTORY) as tmp:
                 directory = Path(tmp)
                 with Helper(directory, kind, stop=STOP) as helper:
                     # Keep the initialized helper; only collection follows demand.
@@ -119,6 +127,14 @@ def collect(kind):
                         captured = time.time()
                         if kind == 'shader':
                             values = decode_shader(directory)
+                            # About one capture in 25 drops cores: no ring that window, or a
+                            # repeated sample timestamp. Each core keeps its last measured
+                            # reading for five seconds, the age readers already call stale.
+                            for index, value in enumerate(values):
+                                if value is not None:
+                                    held[index] = (value, captured)
+                                elif held[index] and captured - held[index][1] <= 5:
+                                    values[index] = held[index][0]
                             publish(key, {'values': values, 'timestamp': captured, 'window_ms': 20,
                                           'status': 'live' if all(v is not None for v in values) else 'partial'})
                         else:
@@ -158,6 +174,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     # Bind before starting either helper; another owner of :8766 is a real error.
     server = ThreadingHTTPServer(('127.0.0.1', 8766), Handler)
+    # The port has one owner, so anything left here belongs to a killed run.
+    shutil.rmtree(STATE_DIRECTORY, ignore_errors=True)
+    STATE_DIRECTORY.mkdir(parents=True)
     workers = [threading.Thread(target=collect, args=(kind,)) for kind in ('shader', 'controller')]
 
     def shutdown(*_):

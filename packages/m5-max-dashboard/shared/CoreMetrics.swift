@@ -70,16 +70,16 @@ struct CoreGroup {
             })
         }
         let values = sample.cores.compactMap { $0 }
-        let mean = values.count == 40 ? values.reduce(0, +) / 40 : nil
-        let peak = values.count == 40 ? values.max() : nil
+        // Over the cores that have a reading; Readings carries how many.
+        let mean = values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        let peak = values.max()
         let summaries = [CoreSummary(label: "Mean", value: fixed(mean)),
                          CoreSummary(label: "Peak", value: fixed(peak, places: 0)),
                          CoreSummary(label: "Readings", value: "\(values.count)/40", unit: "")]
         let window = sample.windowMilliseconds.map { " | \($0) ms snapshots" } ?? ""
         return CoreGroup(title: "GPU SHADER THROUGHPUT | % peak", summaries: summaries,
                          detail: "% peak instruction throughput\(window) | \(sample.status)",
-                         status: sample.status == "Live" ? nil
-                            : sample.sampledAt != nil ? "Partial" : sample.status == "Starting" ? "Starting"
+                         status: !values.isEmpty ? nil : sample.status == "Starting" ? "Starting"
                             : sample.status.hasPrefix("Stale") ? "Stale" : "Unavailable",
                          columns: columns)
     }

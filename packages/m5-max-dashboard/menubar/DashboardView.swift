@@ -58,11 +58,56 @@ final class DashboardModel: ObservableObject {
 }
 
 private enum MetricColumns {
-    static let label: CGFloat = 128
+    static let label: CGFloat = 132
     static let bar: CGFloat = 118
     static let value: CGFloat = 76
     static let unit: CGFloat = 36
     static let gap: CGFloat = 12
+}
+
+private func levelColor(_ value: Double?) -> Color {
+    guard let value, value.isFinite else { return Color(nsColor: .systemGreen) }
+    return Color(nsColor: value < 50 ? .systemGreen : value < 80 ? .systemYellow : .systemRed)
+}
+
+// Solid fill shows the window mean; translucent bar + crisp tick show the burst peak.
+private struct PeakCapacityBar: View {
+    let value: Double?
+    let peak: Double?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            let height = proxy.size.height
+            let meanRatio = value.map { min(1, max(0, $0 / 100)) } ?? 0
+            let peakRatio = peak.map { max(meanRatio, min(1, max(0, $0 / 100))) } ?? meanRatio
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 2.5)
+                    .fill(Color(nsColor: .quaternaryLabelColor).opacity(value == nil ? 0.25 : 0.45))
+                if peak != nil, peakRatio > 0 {
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(levelColor(peak).opacity(0.28))
+                        .frame(width: max(2, width * peakRatio))
+                }
+                if value != nil, meanRatio > 0 {
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(levelColor(value))
+                        .frame(width: max(2, width * meanRatio))
+                }
+                if let peak, peak > (value ?? 0) + 1 {
+                    Rectangle()
+                        .fill(levelColor(peak).opacity(0.95))
+                        .frame(width: 1.5, height: height)
+                        .offset(x: max(0, min(width - 1.5, width * peakRatio - 1.5)))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 2.5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 2.5)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.5)
+            )
+        }
+    }
 }
 
 // Presentation thresholds, not hardware-specific throttling limits.
@@ -186,24 +231,42 @@ private struct CoreMeter: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(String(core.id)).frame(width: 18, alignment: .trailing)
-            CapacityIndicator(label: "Core \(core.id)", value: core.percent)
-                .frame(maxWidth: .infinity).frame(height: 10)
+            if core.peak != nil {
+                PeakCapacityBar(value: core.percent, peak: core.peak)
+                    .frame(maxWidth: .infinity).frame(height: 10)
+            } else {
+                CapacityIndicator(label: "Core \(core.id)", value: core.percent)
+                    .frame(maxWidth: .infinity).frame(height: 10)
+            }
             Text(fixed(core.percent, places: 0, suffix: "%"))
                 .frame(width: 36, alignment: .trailing)
         }
         .font(.system(size: 11)).monospacedDigit()
         .frame(maxWidth: .infinity).frame(height: 18)
+        .help(core.peak.map { "Core \(core.id) — mean \(fixed(core.percent))%, burst peak \(fixed($0, places: 0))%" } ?? "")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Core \(core.id), \(core.percent.map { fixed($0, places: 0) + " percent" } ?? "unavailable")")
     }
 }
 
-private struct CoreMeters: View {
+private struct CoreMeters<HeaderAccessory: View>: View {
     let title: String
     let group: CoreGroup
+    let accessory: HeaderAccessory
+
+    init(title: String, group: CoreGroup, @ViewBuilder accessory: () -> HeaderAccessory) {
+        self.title = title
+        self.group = group
+        self.accessory = accessory()
+    }
 
     var body: some View {
-        MetricSection(title) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Spacer(minLength: 8)
+                accessory
+            }
             if !group.summaries.isEmpty {
                 HStack(spacing: 16) {
                     ForEach(group.summaries.indices, id: \.self) { index in
@@ -242,7 +305,15 @@ private struct CoreMeters: View {
                 Text(status).font(.caption).foregroundStyle(.orange)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 6)
         .help(group.detail)
+    }
+}
+
+extension CoreMeters where HeaderAccessory == EmptyView {
+    init(title: String, group: CoreGroup) {
+        self.init(title: title, group: group) { EmptyView() }
     }
 }
 
@@ -294,6 +365,7 @@ struct DashboardView: View {
     @ObservedObject var model: DashboardModel
     let quit: () -> Void
     @State private var copyFeedback = ""
+    @State private var selectedGPUUnit: GPUUnitKind = .mxu
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -307,7 +379,22 @@ struct DashboardView: View {
                         processes(s)
                         Divider()
                         gpu(s)
-                        CoreMeters(title: "GPU shader throughput | % peak", group: .gpu(s.shaderCores))
+                        if !s.shaderCores.units.isEmpty {
+                            gpuUnits(s)
+                        }
+                        CoreMeters(title: gpuCoreTitle(s), group: .gpu(s.shaderCores, unit: selectedGPUUnit)) {
+                            if !s.shaderCores.units.isEmpty {
+                                Picker("", selection: $selectedGPUUnit) {
+                                    ForEach(GPUUnitKind.coreGridUnits) { unit in
+                                        Text(unit.shortLabel).tag(unit)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .controlSize(.mini)
+                                .frame(maxWidth: 320)
+                            }
+                        }
                         Divider()
                         memory(s)
                         memoryProcesses(s)
@@ -367,7 +454,7 @@ struct DashboardView: View {
 
     private func copyAllStats() {
         guard let snapshot = model.snapshot else { return }
-        var text = dashboard(snapshot).map { $0.map(\.text).joined() }.joined(separator: "\n") + "\n"
+        var text = dashboard(snapshot, gpuUnit: selectedGPUUnit).map { $0.map(\.text).joined() }.joined(separator: "\n") + "\n"
         if model.error != nil { text = "STALE SNAPSHOT\n\n" + text }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -394,6 +481,35 @@ struct DashboardView: View {
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func gpuCoreTitle(_ s: Snapshot) -> String {
+        guard !s.shaderCores.units.isEmpty else { return "GPU shader throughput | % peak" }
+        return "GPU cores | \(s.shaderCores.preferredGridUnit(selectedGPUUnit).label)"
+    }
+
+    private func gpuUnits(_ s: Snapshot) -> some View {
+        let window = s.shaderCores.windowMilliseconds ?? 10
+        return MetricSection("GPU execution units | % peak (\(window) ms)") {
+            ForEach(GPUUnitKind.displayUnits) { kind in
+                let unit = s.shaderCores.units[kind]
+                HStack(spacing: MetricColumns.gap) {
+                    MetricLabel(text: kind.label)
+                    PeakCapacityBar(value: unit?.mean, peak: unit?.peak)
+                        .frame(width: MetricColumns.bar, height: 12)
+                    MetricValue(value: fixed(unit?.mean, places: 0), unit: "%")
+                    Text("peak " + fixed(unit?.peak, places: 0, width: 3, suffix: "%"))
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        .frame(width: 66, alignment: .trailing)
+                    if let tag = unit?.imbalanceTag {
+                        Text(tag).font(.caption).foregroundStyle(.orange).monospacedDigit()
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 18)
+                .help(unit?.tooltip ?? kind.description)
             }
         }
     }

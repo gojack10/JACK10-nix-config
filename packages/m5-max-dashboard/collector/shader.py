@@ -123,13 +123,16 @@ def derive(profile, source='', allow_partial=False, metrics=None):
                 if sample_count and (count != sample_count or len(finite) != count):
                     raise ValueError('derived output has missing or nonfinite samples')
                 weighted = None
+                peak = None
                 if sample_count and count > 1:
                     durations = timing['DeltaSeconds'][1:]  # Exclude the copied first interval.
-                    weighted = sum(v * dt for v, dt in zip(values[1:], durations)) / sum(durations)
+                    interval_values = values[1:]
+                    weighted = sum(v * dt for v, dt in zip(interval_values, durations)) / sum(durations)
+                    peak = max(interval_values)
                 report['metrics'][metric] = {'count': count, 'finite_count': len(finite),
                     'min': min(finite) if finite else None, 'max': max(finite) if finite else None,
                     'mean': sum(finite) / len(finite) if finite else None,
-                    'time_weighted_mean': weighted, 'first': finite[:8], 'values': values}
+                    'time_weighted_mean': weighted, 'peak': peak, 'first': finite[:8], 'values': values}
                 destroy(series)
         # The native output pointer array is malloc-owned; each series was destroyed above.
         if output:

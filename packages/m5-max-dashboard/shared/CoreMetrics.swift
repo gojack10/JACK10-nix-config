@@ -1,8 +1,121 @@
 import Foundation
 
+enum GPUUnitKind: String, CaseIterable, Identifiable {
+    case mxu
+    case limiter
+    case alu
+    case addressGen = "address_gen"
+    case controlFlow = "control_flow"
+    case occupancy
+    case l1
+    case shader
+
+    var id: String { rawValue }
+
+    static let displayUnits: [GPUUnitKind] = [.mxu, .limiter, .alu, .addressGen, .controlFlow, .occupancy, .l1]
+    static let coreGridUnits: [GPUUnitKind] = [.mxu, .limiter, .alu, .occupancy, .l1]
+
+    var label: String {
+        switch self {
+        case .mxu: return "MXU Utilization"
+        case .limiter: return "Shader Core Limiter"
+        case .alu: return "ALU Utilization"
+        case .addressGen: return "Address Gen"
+        case .controlFlow: return "Control Flow"
+        case .occupancy: return "Compute Occupancy"
+        case .l1: return "L1 Total Occupancy"
+        case .shader: return "Shader Core Util"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .mxu: return "MXU"
+        case .limiter: return "Limiter"
+        case .alu: return "ALU"
+        case .addressGen: return "Addr Gen"
+        case .controlFlow: return "Ctrl Flow"
+        case .occupancy: return "Occupancy"
+        case .l1: return "L1 Cache"
+        case .shader: return "Shader"
+        }
+    }
+
+    var cliName: String {
+        rawValue.replacingOccurrences(of: "_", with: "-")
+    }
+
+    init?(cliArgument: String) {
+        let normalized = cliArgument.lowercased().replacingOccurrences(of: "-", with: "_")
+        self.init(rawValue: normalized)
+    }
+
+    var description: String {
+        switch self {
+        case .mxu: return "Neural Accelerator matrix-multiply throughput (% peak)"
+        case .limiter: return "Instruction Throughput Limiter across shader pipelines (% peak)"
+        case .alu: return "F32, F16, Int32/Cond, and complex/convert ALU throughput (% peak)"
+        case .addressGen: return "Address Generation unit throughput (% peak)"
+        case .controlFlow: return "Control Flow branch and loop throughput (% peak)"
+        case .occupancy: return "Compute simdgroups in flight relative to hardware maximum"
+        case .l1: return "On-core L1 cache bytes occupied relative to capacity"
+        case .shader: return "Combined instruction throughput across MXU, ALU, Address Gen and Control Flow (% peak)"
+        }
+    }
+}
+
+struct GPUUnitReading {
+    let kind: GPUUnitKind
+    let name: String
+    let cores: [Double?]
+    let peaks: [Double?]
+
+    var validMeans: [Double] { cores.compactMap { $0 } }
+    var validPeaks: [Double] { peaks.compactMap { $0 } }
+    var readings: Int { validMeans.count }
+    var mean: Double? { validMeans.isEmpty ? nil : validMeans.reduce(0, +) / Double(validMeans.count) }
+    var peak: Double? { validPeaks.max() }
+    var minCore: Double? { validMeans.min() }
+    var maxCore: Double? { validMeans.max() }
+    var activeCores: Int { validPeaks.filter { $0 >= 0.5 }.count }
+
+    // Surface core imbalance only when some cores sit idle or lag materially.
+    var imbalanceTag: String? {
+        guard let peak, peak >= 5, readings > 0 else { return nil }
+        if activeCores < readings { return "\(activeCores)/\(readings) cores" }
+        if let lo = minCore, let hi = maxCore, hi - lo >= 15 {
+            return "\(Int(lo.rounded()))-\(Int(hi.rounded()))%"
+        }
+        return nil
+    }
+
+    var tooltip: String {
+        var parts = ["\(name) — \(kind.description)"]
+        if let mean { parts.append("Mean \(fixed(mean))%") }
+        if let peak { parts.append("Burst peak \(fixed(peak, places: 0))%") }
+        if let lo = minCore, let hi = maxCore {
+            parts.append("Cores \(fixed(lo))-\(fixed(hi))% (\(activeCores)/\(readings) active)")
+        }
+        return parts.joined(separator: " | ")
+    }
+
+    var json: [String: Any] {
+        ["name": name,
+         "cores": cores.map { $0.map { $0 as Any } ?? NSNull() },
+         "peaks": peaks.map { $0.map { $0 as Any } ?? NSNull() },
+         "mean": mean.map { $0 as Any } ?? NSNull(),
+         "peak": peak.map { $0 as Any } ?? NSNull(),
+         "min": minCore.map { $0 as Any } ?? NSNull(),
+         "max": maxCore.map { $0 as Any } ?? NSNull(),
+         "active_cores": activeCores,
+         "readings": readings]
+    }
+}
+
 struct CoreReading {
     let id: Int
     let percent: Double?
+    var peak: Double? = nil
 }
 
 struct CoreColumn {
@@ -61,24 +174,33 @@ struct CoreGroup {
                          status: columns.isEmpty ? "Unavailable" : nil, columns: columns)
     }
 
-    static func gpu(_ sample: GPUCoreSample) -> CoreGroup {
+    static func gpu(_ sample: GPUCoreSample, unit requested: GPUUnitKind = .mxu) -> CoreGroup {
+        let kind = sample.preferredGridUnit(requested)
+        let reading = sample.unit(kind)
+        let coreValues = reading?.cores ?? sample.cores
+        let corePeaks = reading?.peaks
         let columns = (0..<4).map { column in
             let start = column * 10
             // Counter-source ranges, not a claimed physical chip floorplan.
             return CoreColumn(title: "Cores \(start)-\(start + 9)", cores: (start..<(start + 10)).map {
-                CoreReading(id: $0, percent: sample.cores[$0])
+                CoreReading(id: $0, percent: coreValues[$0], peak: corePeaks?[$0])
             })
         }
-        let values = sample.cores.compactMap { $0 }
-        // Over the cores that have a reading; Readings carries how many.
+        let values = coreValues.compactMap { $0 }
         let mean = values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
-        let peak = values.max()
+        let peak = reading?.peak ?? values.max()
+        let countLabel = reading != nil && values.count == 40 ? "Active" : "Readings"
+        let countValue = reading != nil && values.count == 40
+            ? "\(reading!.activeCores)/40" : "\(values.count)/40"
         let summaries = [CoreSummary(label: "Mean", value: fixed(mean)),
-                         CoreSummary(label: "Peak", value: fixed(peak, places: 0)),
-                         CoreSummary(label: "Readings", value: "\(values.count)/40", unit: "")]
+                         CoreSummary(label: reading != nil ? "Burst peak" : "Peak", value: fixed(peak, places: 0)),
+                         CoreSummary(label: countLabel, value: countValue, unit: "")]
         let window = sample.windowMilliseconds.map { " | \($0) ms snapshots" } ?? ""
-        return CoreGroup(title: "GPU SHADER THROUGHPUT | % peak", summaries: summaries,
-                         detail: "% peak instruction throughput\(window) | \(sample.status)",
+        let title = reading != nil
+            ? "GPU CORES | \(kind.label.uppercased()) | % peak"
+            : "GPU SHADER THROUGHPUT | % peak"
+        return CoreGroup(title: title, summaries: summaries,
+                         detail: "\(kind.description)\(window) | \(sample.status)",
                          status: !values.isEmpty ? nil : sample.status == "Starting" ? "Starting"
                             : sample.status.hasPrefix("Stale") ? "Stale" : "Unavailable",
                          columns: columns)
@@ -87,13 +209,39 @@ struct CoreGroup {
 
 struct GPUCoreSample {
     let cores: [Double?]
+    let units: [GPUUnitKind: GPUUnitReading]
     let sampledAt: Date?
     let windowMilliseconds: Int?
     let status: String
 
     static func unavailable(_ reason: String) -> GPUCoreSample {
-        GPUCoreSample(cores: Array(repeating: nil, count: 40), sampledAt: nil,
+        GPUCoreSample(cores: Array(repeating: nil, count: 40), units: [:], sampledAt: nil,
                       windowMilliseconds: nil, status: reason)
+    }
+
+    func unit(_ kind: GPUUnitKind) -> GPUUnitReading? {
+        units[kind]
+    }
+
+    func preferredGridUnit(_ requested: GPUUnitKind = .mxu) -> GPUUnitKind {
+        if units[requested] != nil { return requested }
+        if units[.mxu] != nil { return .mxu }
+        return .shader
+    }
+
+    private static func decodeSeries(_ raw: Any?) -> [Double?]? {
+        guard let list = raw as? [Any], list.count == 40 else { return nil }
+        var values: [Double?] = []
+        values.reserveCapacity(40)
+        for item in list {
+            if item is NSNull { values.append(nil); continue }
+            guard let number = item as? NSNumber, number.doubleValue.isFinite,
+                  (0...100).contains(number.doubleValue) else {
+                return nil
+            }
+            values.append(number.doubleValue)
+        }
+        return values
     }
 
     // Both existing research views expose /api: core-only or combined bandwidth.
@@ -107,30 +255,45 @@ struct GPUCoreSample {
             return .unavailable(["starting", "idle"].contains(status) ? "Starting"
                 : clean(source["error"] as? String ?? "Bridge \(status)"))
         }
-        guard let raw = (source["values"] ?? source["cores"]) as? [Any], raw.count == 40,
+        guard let cores = decodeSeries(source["values"] ?? source["cores"]),
               let timestamp = (source["timestamp"] as? NSNumber)?.doubleValue,
               timestamp.isFinite, timestamp > 0, timestamp <= Date().timeIntervalSince1970 + 2 else {
             return .unavailable("Invalid bridge readings")
         }
-        var cores: [Double?] = []
-        for value in raw {
-            if value is NSNull { cores.append(nil); continue }
-            guard let number = value as? NSNumber, number.doubleValue.isFinite,
-                  (0...100).contains(number.doubleValue) else {
-                return .unavailable("Invalid bridge readings")
+        var units: [GPUUnitKind: GPUUnitReading] = [:]
+        if let rawUnits = source["units"] as? [String: Any] {
+            for kind in GPUUnitKind.allCases {
+                guard let entry = rawUnits[kind.rawValue] as? [String: Any],
+                      let unitCores = decodeSeries(entry["cores"]),
+                      let unitPeaks = decodeSeries(entry["peaks"]) else { continue }
+                let name = entry["name"] as? String ?? kind.label
+                units[kind] = GPUUnitReading(kind: kind, name: name, cores: unitCores, peaks: unitPeaks)
             }
-            cores.append(number.doubleValue)
         }
+        let partial = units.isEmpty
+            ? cores.contains(where: { $0 == nil })
+            : GPUUnitKind.displayUnits.contains(where: { (units[$0]?.readings ?? 0) < 40 })
         let window = ((source["window_ms"] ?? root["window_ms"]) as? NSNumber)?.intValue
-        return GPUCoreSample(cores: cores, sampledAt: Date(timeIntervalSince1970: timestamp),
-                             windowMilliseconds: window ?? 20,
-                             status: cores.contains(where: { $0 == nil }) ? "Partial reading" : "Live")
+        return GPUCoreSample(cores: cores, units: units, sampledAt: Date(timeIntervalSince1970: timestamp),
+                             windowMilliseconds: window ?? 10,
+                             status: partial ? "Partial reading" : "Live")
     }
 
     var json: [String: Any] {
-        ["cores": cores.map { $0.map { $0 as Any } ?? NSNull() },
-         "timestamp": sampledAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
-         "window_ms": windowMilliseconds.map { $0 as Any } ?? NSNull(), "status": status]
+        var result: [String: Any] = [
+            "cores": cores.map { $0.map { $0 as Any } ?? NSNull() },
+            "timestamp": sampledAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
+            "window_ms": windowMilliseconds.map { $0 as Any } ?? NSNull(),
+            "status": status,
+        ]
+        if !units.isEmpty {
+            var encodedUnits: [String: Any] = [:]
+            for kind in GPUUnitKind.allCases {
+                if let reading = units[kind] { encodedUnits[kind.rawValue] = reading.json }
+            }
+            result["units"] = encodedUnits
+        }
+        return result
     }
 }
 

@@ -36,23 +36,49 @@ def publish(key, value):
         print(key + ': ' + value['status'], flush=True)
 
 
-def shader_value(profile):
+UNIT_SPECS = (
+    ('mxu', 'MXU Utilization'),
+    ('limiter', 'Shader Core Limiter'),
+    ('alu', 'ALU Utilization'),
+    ('address_gen', 'Address Generation Utilization'),
+    ('control_flow', 'Control Flow Utilization'),
+    ('occupancy', 'Compute Occupancy'),
+    ('l1', 'L1 Total Occupancy'),
+    ('shader', 'Shader Core Utilization'),
+)
+UNIT_METRICS = [name for _, name in UNIT_SPECS]
+
+
+def quiet_units():
+    return {key: (0.0, 0.0) for key, _ in UNIT_SPECS}
+
+
+def shader_units(profile):
     if profile.get('error') != 0:
         raise ValueError('Shader parse failed')
     counts = [counter['count'] for counter in profile.get('counters', [])]
     # Jack selected zero for a valid quiet capture with no sampling interval.
     if counts and max(counts) <= 1:
-        return 0.0
-    report = derive(profile, metrics=['Shader Core Utilization'])
-    metric = report['metrics'].get('Shader Core Utilization', {})
-    value = metric.get('time_weighted_mean')
+        return quiet_units()
+    report = derive(profile, metrics=UNIT_METRICS)
     if (not report['native_ok'] or report['native_error'] or
-            not profile.get('timing', {}).get('native_timing_ok') or
-            metric.get('count', 0) < 2 or metric.get('count') != metric.get('finite_count') or
-            value is None or not math.isfinite(value) or
-            not 0 <= metric.get('min', -1) <= metric.get('max', 2) <= 1.000001):
+            not profile.get('timing', {}).get('native_timing_ok')):
         raise ValueError('Shader timing or derived metric unavailable')
-    return min(100.0, value * 100)
+    units = {}
+    for key, name in UNIT_SPECS:
+        metric = report['metrics'].get(name, {})
+        value = metric.get('time_weighted_mean')
+        peak = metric.get('peak')
+        if (metric.get('count', 0) < 2 or metric.get('count') != metric.get('finite_count') or
+                value is None or peak is None or
+                not math.isfinite(value) or not math.isfinite(peak) or
+                not 0 <= metric.get('min', -1) <= metric.get('max', 2) <= 1.05):
+            units[key] = None
+            continue
+        units[key] = (min(100.0, value * 100), min(100.0, peak * 100))
+    if units.get('shader') is None and units.get('mxu') is None:
+        raise ValueError('Shader derived metrics unavailable')
+    return units
 
 
 def decode_shader(directory):
@@ -65,21 +91,59 @@ def decode_shader(directory):
     if decoder.returncode not in (0, 1):
         raise RuntimeError(f'Shader decoder failed ({decoder.returncode})')
     readable = json.loads((directory / 'capture' / 'capture.json').read_text())['readable']
-    values = []
+    readings = []
     for index in range(40):
         if not readable[index]:
-            values.append(None)
+            readings.append(None)
             continue
         ring = directory / 'capture' / f'ring-{index}.bin'
         profile = directory / f'profile-{index}.json'
         if ring.stat().st_size == 0:
-            values.append(0.0)
+            readings.append(quiet_units())
             continue
         try:
-            values.append(shader_value(json.loads(profile.read_text())))
+            readings.append(shader_units(json.loads(profile.read_text())))
         except (OSError, ValueError, KeyError):
-            values.append(None)
-    return values
+            readings.append(None)
+    return readings
+
+
+def format_shader_payload(readings, captured):
+    units = {}
+    complete = True
+    for key, name in UNIT_SPECS:
+        core_means = []
+        core_peaks = []
+        for core in readings:
+            pair = core.get(key) if core else None
+            if pair is None:
+                core_means.append(None)
+                core_peaks.append(None)
+            else:
+                core_means.append(pair[0])
+                core_peaks.append(pair[1])
+        valid_means = [v for v in core_means if v is not None]
+        valid_peaks = [v for v in core_peaks if v is not None]
+        if len(valid_means) != 40:
+            complete = False
+        units[key] = {
+            'name': name,
+            'cores': core_means,
+            'peaks': core_peaks,
+            'mean': sum(valid_means) / len(valid_means) if valid_means else None,
+            'peak': max(valid_peaks) if valid_peaks else None,
+            'min': min(valid_means) if valid_means else None,
+            'max': max(valid_means) if valid_means else None,
+            'active_cores': sum(1 for v in valid_peaks if v >= 0.5),
+            'readings': len(valid_means),
+        }
+    return {
+        'values': units['shader']['cores'],
+        'units': units,
+        'timestamp': captured,
+        'window_ms': 10,
+        'status': 'live' if complete else 'partial',
+    }
 
 
 def controller_value(directory):
@@ -126,17 +190,16 @@ def collect(kind):
                             continue
                         captured = time.time()
                         if kind == 'shader':
-                            values = decode_shader(directory)
+                            readings = decode_shader(directory)
                             # About one capture in 25 drops cores: no ring that window, or a
                             # repeated sample timestamp. Each core keeps its last measured
                             # reading for five seconds, the age readers already call stale.
-                            for index, value in enumerate(values):
-                                if value is not None:
-                                    held[index] = (value, captured)
+                            for index, reading in enumerate(readings):
+                                if reading is not None:
+                                    held[index] = (reading, captured)
                                 elif held[index] and captured - held[index][1] <= 5:
-                                    values[index] = held[index][0]
-                            publish(key, {'values': values, 'timestamp': captured, 'window_ms': 10,
-                                          'status': 'live' if all(v is not None for v in values) else 'partial'})
+                                    readings[index] = held[index][0]
+                            publish(key, format_shader_payload(readings, captured))
                         else:
                             publish(key, controller_value(directory))
                         STOP.wait(max(0, 1 - (time.monotonic() - started)))

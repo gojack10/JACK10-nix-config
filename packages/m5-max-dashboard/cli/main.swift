@@ -1,30 +1,62 @@
 import AppKit
 import Darwin
 
-let arguments = Set(CommandLine.arguments.dropFirst())
-let allowed: Set<String> = ["--once", "--watch", "--json", "--help", "-h"]
-if arguments.contains("--help") || arguments.contains("-h") {
+var rawArgs = Array(CommandLine.arguments.dropFirst())
+var once = false, watchFlag = false, json = false, showHelp = false
+var selectedGPUUnit: GPUUnitKind = .mxu
+var index = 0
+while index < rawArgs.count {
+    let arg = rawArgs[index]
+    switch arg {
+    case "--once": once = true
+    case "--watch": watchFlag = true
+    case "--json": json = true
+    case "--help", "-h": showHelp = true
+    case "--gpu-unit":
+        guard index + 1 < rawArgs.count, let unit = GPUUnitKind(cliArgument: rawArgs[index + 1]) else {
+            FileHandle.standardError.write(Data("m5-max-dashboard: invalid --gpu-unit (use --help)\n".utf8))
+            exit(2)
+        }
+        selectedGPUUnit = unit
+        index += 1
+    default:
+        if arg.hasPrefix("--gpu-unit=") {
+            let value = String(arg.dropFirst("--gpu-unit=".count))
+            guard let unit = GPUUnitKind(cliArgument: value) else {
+                FileHandle.standardError.write(Data("m5-max-dashboard: invalid --gpu-unit (use --help)\n".utf8))
+                exit(2)
+            }
+            selectedGPUUnit = unit
+        } else {
+            FileHandle.standardError.write(Data("m5-max-dashboard: use --help for usage\n".utf8))
+            exit(2)
+        }
+    }
+    index += 1
+}
+if showHelp {
+    let unitList = GPUUnitKind.allCases.map(\.cliName).joined(separator: ", ")
     print("""
-    m5-max-dashboard [--once | --watch] [--json]
+    m5-max-dashboard [--once | --watch] [--json] [--gpu-unit <unit>]
 
-    System pulse - CPU, GPU, per-core meters, memory, thermals, fans, top CPU and top memory.
-    GPU shader and memory-bandwidth meters use the bridge at 127.0.0.1:8766.
+    System pulse - CPU, GPU execution units, per-core meters, memory, thermals, fans, top CPU and top memory.
+    GPU unit and memory-bandwidth meters use the bridge at 127.0.0.1:8766.
     Interactive terminals watch by default. Pipes get one snapshot.
-      --once   Print one reading and exit
-      --watch  Refresh every second
-      --json   Emit JSON instead of the aligned dashboard
+      --once              Print one reading and exit
+      --watch             Refresh every second
+      --json              Emit JSON instead of the aligned dashboard (includes all 40 cores per unit)
+      --gpu-unit <unit>   Unit for the 40-core GPU grid: \(unitList) (default: mxu)
 
     Watch keys: j/k or arrows scroll - h/l scroll sideways - g/G start/end - q quit
     """)
     exit(0)
 }
-if !arguments.isSubset(of: allowed) || (arguments.contains("--once") && arguments.contains("--watch")) {
+if once && watchFlag {
     FileHandle.standardError.write(Data("m5-max-dashboard: use --help for usage\n".utf8))
     exit(2)
 }
-let json = arguments.contains("--json")
 let terminal = isatty(STDOUT_FILENO) != 0 && ProcessInfo.processInfo.environment["TERM"] != "dumb"
-let watch = arguments.contains("--watch") || (terminal && !arguments.contains("--once") && !json)
+let watch = watchFlag || (terminal && !once && !json)
 let screen = terminal && watch && !json
 let keyboard = screen && isatty(STDIN_FILENO) != 0
 
@@ -157,7 +189,7 @@ do {
                 writeAll(try snapshot.json())
                 write("\n")
             } else {
-                rows = dashboard(snapshot)
+                rows = dashboard(snapshot, gpuUnit: selectedGPUUnit)
                 if !screen { write(rows.map { $0.map(render).joined() }.joined(separator: "\n") + "\n") }
             }
             nextSample = Date().addingTimeInterval(1)

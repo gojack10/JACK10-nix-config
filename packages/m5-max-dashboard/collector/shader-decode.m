@@ -29,9 +29,21 @@ static NSSet *throughput_tracks(id processor) {
     void *lib = library();
     typedef unsigned long long ID;
     ID gpu = [processor agxpsGPU];
-    ID metric = ((ID (*)(ID, const char *))dlsym(lib, "agxps_counter_get_ident"))(gpu, "Shader Core Utilization");
+    static const char *const targets[] = {
+        "Shader Core Utilization",
+        "Shader Core Limiter",
+        "Compute Occupancy",
+        "L1 Total Occupancy",
+    };
+    enum { targetCount = sizeof(targets) / sizeof(targets[0]) };
+    ID metrics[targetCount];
+    ID (*getIdent)(ID, const char *) = (ID (*)(ID, const char *))dlsym(lib, "agxps_counter_get_ident");
+    for (size_t i = 0; i < targetCount; i++) {
+        metrics[i] = getIdent(gpu, targets[i]);
+        if (!metrics[i]) return nil;
+    }
     ID *ids = NULL, count = 0;
-    BOOL ok = ((bool (*)(ID, const ID *, ID, ID **, ID *))dlsym(lib, "agxps_counter_get_raw_counters_used_by_derived_counters"))(gpu, &metric, 1, &ids, &count);
+    BOOL ok = ((bool (*)(ID, const ID *, ID, ID **, ID *))dlsym(lib, "agxps_counter_get_raw_counters_used_by_derived_counters"))(gpu, metrics, targetCount, &ids, &count);
     if (!ok || !count || count > 4096) { free(ids); return nil; }
     NSMutableSet *names = [NSMutableSet set];
     for (ID i = 0; i < count; i++) {

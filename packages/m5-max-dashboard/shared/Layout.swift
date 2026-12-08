@@ -29,20 +29,39 @@ private let textLabelWidth = 20
 private let textBarWidth = 14
 private let textValueWidth = 9
 
+private func barPieces(percent: Double?, peak: Double? = nil, neutral: Bool = false) -> Row {
+    let filled = percent.map { Int((min(100, max(0, $0)) / 10).rounded()) } ?? 0
+    let peakCells = peak.map { max(filled, Int((min(100, max(0, $0)) / 10).rounded())) } ?? filled
+    let burst = max(0, peakCells - filled)
+    let empty = max(0, 10 - filled - burst)
+    var pieces: Row = []
+    if filled > 0 {
+        pieces.append(Piece(text: String(repeating: "█", count: filled), tone: neutral ? .blue : level(percent)))
+    }
+    if burst > 0 {
+        pieces.append(Piece(text: String(repeating: "▒", count: burst), tone: neutral ? .blue : level(peak)))
+    }
+    if empty > 0 {
+        pieces.append(Piece(text: String(repeating: percent == nil ? "-" : "░", count: empty), tone: .muted))
+    }
+    return pieces
+}
+
 private func metricRow(_ label: String, _ value: String, unit: String = "",
-                       percent: Double? = nil, bar: Bool = false, neutral: Bool = false,
-                       child: Bool = false, detail: String = "") -> Row {
+                       percent: Double? = nil, peak: Double? = nil, bar: Bool = false, neutral: Bool = false,
+                       child: Bool = false, detail: String = "", alert: String? = nil) -> Row {
     var result = [Piece(text: "  " + rightPad(label, textLabelWidth), tone: child ? .muted : .plain)]
     if bar {
-        let filled = percent.map { Int((min(100, max(0, $0)) / 10).rounded()) } ?? 0
-        result.append(Piece(text: String(repeating: "█", count: filled), tone: neutral ? .blue : level(percent)))
-        result.append(Piece(text: String(repeating: percent == nil ? "-" : "░", count: 10 - filled), tone: .muted))
+        result += barPieces(percent: percent, peak: peak, neutral: neutral)
         result.append(Piece(text: String(repeating: " ", count: textBarWidth - 10)))
     } else {
         result.append(Piece(text: String(repeating: " ", count: textBarWidth)))
     }
     result.append(Piece(text: leftPad(value, textValueWidth) + " "))
     result.append(Piece(text: rightPad(unit, 6) + detail, tone: .muted))
+    if let alert {
+        result.append(Piece(text: "  " + alert, tone: .orange))
+    }
     return result
 }
 
@@ -77,11 +96,9 @@ private func coreSection(_ group: CoreGroup) -> Section {
                 continue
             }
             let core = column.cores[index]
-            let filled = core.percent.map { Int((min(100, max(0, $0)) / 10).rounded()) } ?? 0
-            pieces += [Piece(text: leftPad(String(core.id), 2) + " ["),
-                       Piece(text: String(repeating: "█", count: filled), tone: level(core.percent)),
-                       Piece(text: String(repeating: core.percent == nil ? "-" : "░", count: 10 - filled), tone: .muted),
-                       Piece(text: "] " + fixed(core.percent, places: 0, width: 3, suffix: "%"))]
+            pieces.append(Piece(text: leftPad(String(core.id), 2) + " ["))
+            pieces += barPieces(percent: core.percent, peak: core.peak)
+            pieces.append(Piece(text: "] " + fixed(core.percent, places: 0, width: 3, suffix: "%")))
         }
         rows.append(pieces)
     }
@@ -89,7 +106,20 @@ private func coreSection(_ group: CoreGroup) -> Section {
     return Section(title: group.title, rows: rows)
 }
 
-func sections(_ snapshot: Snapshot) -> [Section] {
+private func gpuUnitsSection(_ sample: GPUCoreSample) -> Section? {
+    guard !sample.units.isEmpty else { return nil }
+    let window = sample.windowMilliseconds ?? 10
+    let rows = GPUUnitKind.displayUnits.map { kind -> Row in
+        let unit = sample.units[kind]
+        let peakDetail = "peak " + fixed(unit?.peak, places: 0, width: 3, suffix: "%")
+        return metricRow(kind.label, fixed(unit?.mean, places: 0), unit: "%",
+                         percent: unit?.mean, peak: unit?.peak, bar: true,
+                         detail: peakDetail, alert: unit?.imbalanceTag)
+    }
+    return Section(title: "GPU EXECUTION UNITS | % peak (\(window) ms)", rows: rows)
+}
+
+func sections(_ snapshot: Snapshot, gpuUnit: GPUUnitKind = .mxu) -> [Section] {
     func n(_ key: String) -> Double? { snapshot.number(key) }
     func gib(_ key: String) -> String { fixed(n(key)) }
     func share(_ key: String, of total: String) -> String {
@@ -181,8 +211,11 @@ func sections(_ snapshot: Snapshot) -> [Section] {
         metricRow("System", fixed(n("power.system_watts")), unit: "W"),
         metricRow("Net", n("power.net_watts").map { String(format: "%+.1f", $0) } ?? "-", unit: "W")
     ])
-    return [cpu, coreSection(.cpu(snapshot)), top, gpu, coreSection(.gpu(snapshot.shaderCores)),
-            memory, topMemory, swap, pressureSection, ssd, thermal, fans, power]
+    var result = [cpu, coreSection(.cpu(snapshot)), top, gpu]
+    if let units = gpuUnitsSection(snapshot.shaderCores) { result.append(units) }
+    result += [coreSection(.gpu(snapshot.shaderCores, unit: gpuUnit)),
+               memory, topMemory, swap, pressureSection, ssd, thermal, fans, power]
+    return result
 }
 
 // Nil rows mean the source is unavailable, not that no process uses the resource.
@@ -199,12 +232,12 @@ private func processSection(_ title: String, _ processes: [[String: Any]]?, valu
     return Section(title: title, rows: rows)
 }
 
-func dashboard(_ snapshot: Snapshot) -> [Row] {
+func dashboard(_ snapshot: Snapshot, gpuUnit: GPUUnitKind = .mxu) -> [Row] {
     let formatter = DateFormatter()
     formatter.dateFormat = "HH:mm:ss"
     let header = " | \(snapshot.text("cpu.model")) | Uptime \(snapshot.uptime) | \(formatter.string(from: snapshot.sampledAt))"
     var rows: [Row] = [[Piece(text: "M5 MAX", tone: .heading), Piece(text: header, tone: .muted)], []]
-    for section in sections(snapshot) {
+    for section in sections(snapshot, gpuUnit: gpuUnit) {
         rows.append([Piece(text: section.title, tone: .heading)])
         rows += section.rows
         rows.append([])

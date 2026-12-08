@@ -154,7 +154,7 @@ do {
             let readings = gpu.sample()
             let snapshot = try Snapshot(full: true, shaderCores: readings.cores, bandwidth: readings.bandwidth)
             if json {
-                writeAll(snapshot.data)
+                writeAll(try snapshot.json())
                 write("\n")
             } else {
                 rows = dashboard(snapshot)

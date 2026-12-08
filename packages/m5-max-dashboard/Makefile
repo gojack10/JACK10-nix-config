@@ -7,7 +7,7 @@ FRAMEWORKS = -framework IOKit -framework CoreFoundation -framework Foundation
 SWIFTFLAGS = -swift-version 5 -O -sdk $(SDKROOT) -import-objc-header native/metrics.h
 SHARED = shared/Metrics.swift shared/CoreMetrics.swift shared/GPUBandwidth.swift shared/Layout.swift
 MENU = $(wildcard menubar/*.swift)
-NATIVE = $(BUILD)/metrics.o $(BUILD)/charge_limit.o
+NATIVE = $(BUILD)/metrics.o $(BUILD)/charge_limit.o $(BUILD)/process_state.o
 
 .PHONY: all clean
 all: $(BUILD)/m5-max-dashboard $(BUILD)/m5-max-dashboard-menu $(BUILD)/m5-max-dashboard-memory $(BUILD)/shader-decode
@@ -18,7 +18,7 @@ $(BUILD):
 $(BUILD)/metrics.o: native/metrics.c native/metrics.h native/gpu_counters.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/charge_limit.o: native/charge_limit.m native/metrics.h | $(BUILD)
+$(BUILD)/charge_limit.o $(BUILD)/process_state.o: $(BUILD)/%.o: native/%.m native/metrics.h | $(BUILD)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 
 $(BUILD)/m5-max-dashboard: $(SHARED) cli/main.swift $(NATIVE)

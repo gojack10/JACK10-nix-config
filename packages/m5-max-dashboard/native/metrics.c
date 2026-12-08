@@ -69,6 +69,13 @@ static void field(JSON *out, const char *key, double value) {
     number(out, value);
 }
 
+// For readings whose source resolution is coarser than three decimals.
+static void rounded(JSON *out, const char *key, double value, int places) {
+    append(out, "\"%s\":", key);
+    if (isfinite(value)) append(out, "%.*f", places, value);
+    else append(out, "null");
+}
+
 static void top_memory(JSON *out);
 
 static void memory(JSON *out, int full) {
@@ -405,6 +412,7 @@ static double smc_read(const char *key) {
         case 'ui16': return word;
         case 'ui32': return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16)
                           | ((uint32_t)bytes[2] << 8) | bytes[3];
+        case 'si32': { int32_t value; memcpy(&value, bytes, sizeof(value)); return value; }
         case 'sp78': return (int16_t)word / 256.0;
         case 'sp87': return (int16_t)word / 128.0;
         case 'sp96': return (int16_t)word / 64.0;
@@ -445,6 +453,23 @@ static const char *memory_keys[] = {
     "Tm29", "Tm2D", "Tm2H", "Tm2L", "Tm2P", "Tm2T", "Tm2j", "Tm2n", NULL
 };
 
+// Readings outside the three die groups above, reported one by one under
+// their SMC keys: battery (TB), palm rest (Ts0P, Ts1P), enclosure airflow
+// (Ta), storage (TH, TN), display (TD), regulators, the firmware's own
+// virtual sensors (TV) and its maxima over the port and display arrays
+// (TPDX, TRDX, TUDX, TDVx). Apple documents none of these names.
+static const char *sensor_keys[] = {
+    "TAOL", "TB0T", "TB1T", "TB2T", "TCDX", "TCHP", "TCMb", "TDBP",
+    "TDCR", "TDEC", "TDEL", "TDER", "TDTP", "TDVx", "TDeL", "TDeR",
+    "TH0a", "TH0b", "TH0x", "TMVR", "TN00", "TN01", "TN02", "TN03",
+    "TPDX", "TPMP", "TPSP", "TRDX", "TSVR", "TSWR", "TSXR", "TUDX",
+    "TVA0", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc", "TVMD",
+    "TVMR", "TVMX", "TVMr", "TVNN", "TVS0", "TVSx", "TVV0", "TVmS",
+    "TVms", "TW0P", "TaLP", "TaLT", "TaLW", "TaRF", "TaRT", "TaRW",
+    "TaTP", "Ts00", "Ts04", "Ts08", "Ts0C", "Ts0G", "Ts0K", "Ts0O",
+    "Ts0P", "Ts0R", "Ts0U", "Ts0X", "Ts0a", "Ts0d", "Ts0g", "Ts1P", NULL
+};
+
 static double thermal_peaks[4] = {NAN, NAN, NAN, NAN};
 
 static void temperature_group(JSON *out, const char *name, const char **keys, int index) {
@@ -476,7 +501,24 @@ static void thermals(JSON *out) {
     if (isfinite(soc) && (!isfinite(thermal_peaks[3]) || soc > thermal_peaks[3])) thermal_peaks[3] = soc;
     append(out, ","); field(out, "soc", soc);
     append(out, ","); field(out, "soc_peak", thermal_peaks[3]);
-    append(out, "}");
+    // The battery gauge reports hundredths of a degree.
+    io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    CFMutableDictionaryRef gauge = NULL;
+    if (battery) {
+        IORegistryEntryCreateCFProperties(battery, &gauge, kCFAllocatorDefault, 0);
+        IOObjectRelease(battery);
+    }
+    append(out, ","); rounded(out, "battery", dictionary_number(gauge, CFSTR("Temperature")) / 100, 2);
+    append(out, ","); rounded(out, "battery_virtual", dictionary_number(gauge, CFSTR("VirtualTemperature")) / 100, 2);
+    if (gauge) CFRelease(gauge);
+    append(out, ",\"sensors\":{");
+    for (int i = 0, count = 0; sensor_keys[i]; i++) {
+        double value = smc_read(sensor_keys[i]);
+        if (!isfinite(value) || value <= 0 || value >= 150) continue;
+        if (count++) append(out, ",");
+        rounded(out, sensor_keys[i], value, 1);
+    }
+    append(out, "}}");
 }
 
 static void fans(JSON *out) {
@@ -491,9 +533,36 @@ static void fans(JSON *out) {
         snprintf(key, sizeof(key), "F%dAc", i); field(out, "rpm", smc_read(key));
         snprintf(key, sizeof(key), "F%dMn", i); append(out, ","); field(out, "min", smc_read(key));
         snprintf(key, sizeof(key), "F%dMx", i); append(out, ","); field(out, "max", smc_read(key));
+        snprintf(key, sizeof(key), "F%dmd", i);
+        double mode = smc_read(key);
+        append(out, ",\"mode\":%s,", mode == 0 ? "\"auto\"" : mode == 1 ? "\"manual\"" : "null");
+        rounded(out, "mode_raw", mode, 0);
+        snprintf(key, sizeof(key), "F%dTg", i); append(out, ","); rounded(out, "target_rpm", smc_read(key), 0);
+        snprintf(key, sizeof(key), "F%dDc", i); append(out, ","); rounded(out, "duty_pct", smc_read(key) * 100, 1);
         append(out, "}");
     }
-    append(out, "}");
+    // The firmware's fan-control keys as read. fc0T is the speed it asks for:
+    // 5,349 under a 4,500 rpm manual target on a heat-soaked chassis, 0 on a cool one.
+    append(out, ",\"firmware\":{"); field(out, "fc0T", smc_read("fc0T"));
+    append(out, ","); field(out, "fc0S", smc_read("fc0S"));
+    append(out, ","); field(out, "fcB0", smc_read("fcB0"));
+    append(out, ","); field(out, "fcB1", smc_read("fcB1"));
+    append(out, "}}");
+}
+
+// IOKit exports this without a public header. pmset reads the same settings.
+extern CFDictionaryRef IOPMCopyActivePMPreferences(void);
+
+// pmset's powermode for the source now supplying power. powerd stores all
+// three modes under LowPowerMode: 0 automatic, 1 low power, 2 high power.
+static double power_mode(CFTypeRef sources) {
+    CFDictionaryRef preferences = IOPMCopyActivePMPreferences();
+    CFStringRef source = sources ? IOPSGetProvidingPowerSourceType(sources) : NULL;
+    CFTypeRef settings = preferences && source ? CFDictionaryGetValue(preferences, source) : NULL;
+    double mode = settings && CFGetTypeID(settings) == CFDictionaryGetTypeID()
+        ? dictionary_number(settings, CFSTR("LowPowerMode")) : NAN;
+    if (preferences) CFRelease(preferences);
+    return mode;
 }
 
 static void power(JSON *out, int full) {
@@ -512,6 +581,7 @@ static void power(JSON *out, int full) {
         external = state && CFEqual(state, CFSTR(kIOPSACPowerValue));
         break;
     }
+    double mode = full ? power_mode(info) : NAN;
     if (sources) CFRelease(sources);
     if (info) CFRelease(info);
     double system_watts = smc_read("PSTR");
@@ -523,6 +593,12 @@ static void power(JSON *out, int full) {
     field(out, "system_watts", system_watts);
     append(out, ","); field(out, "adapter_watts", adapter_watts);
     append(out, ","); field(out, "net_watts", net_watts);
+    if (full) {
+        append(out, ","); rounded(out, "powermode", mode, 0);
+        append(out, ",\"powermode_label\":%s", mode == 0 ? "\"automatic\"" : mode == 1 ? "\"low_power\""
+            : mode == 2 ? "\"high_power\"" : "null");
+        append(out, ",\"low_power_mode\":%s", m5_low_power_mode() ? "true" : "false");
+    }
     append(out, "}");
 }
 
@@ -554,6 +630,10 @@ void m5_sample(char *buffer, int capacity, int full) {
     if (full) {
         append(&out, ",\"thermals\":"); thermals(&out);
         append(&out, ",\"fans\":"); fans(&out);
+        static const char *states[] = {"nominal", "fair", "serious", "critical"};
+        int state = m5_thermal_state();
+        append(&out, ",\"thermal_state\":%d,\"thermal_state_label\":", state);
+        if (state >= 0 && state < 4) string(&out, states[state]); else append(&out, "null");
     }
     append(&out, "}");
     if (out.length >= capacity) snprintf(buffer, capacity, "{\"error\":\"metrics buffer full\"}");

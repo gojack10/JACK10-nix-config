@@ -1,7 +1,6 @@
 import Foundation
 
 struct Snapshot {
-    let data: Data
     let values: [String: Any]
     let shaderCores: GPUCoreSample
     let bandwidth: GPUBandwidthSample
@@ -28,7 +27,10 @@ struct Snapshot {
             object["gpu"] = gpu
         }
         values = object
-        data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    func json() throws -> Data {
+        try JSONSerialization.data(withJSONObject: decimals(values), options: [.sortedKeys, .withoutEscapingSlashes])
     }
 
     func value(_ path: String) -> Any? {
@@ -49,6 +51,16 @@ struct Snapshot {
         guard let seconds = number("uptime_seconds") else { return "-" }
         return "\(Int(seconds) / 3600)h \(Int(seconds) % 3600 / 60)m"
     }
+}
+
+// JSONSerialization writes a Double with 17 significant digits (19.167000000000002)
+// and a decimal as written. Three places is the native sampler's own precision.
+private func decimals(_ value: Any) -> Any {
+    if let dictionary = value as? [String: Any] { return dictionary.mapValues(decimals) }
+    if let array = value as? [Any] { return array.map(decimals) }
+    guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID(),
+          CFNumberIsFloatType(number) else { return value }
+    return NSDecimalNumber(string: String(format: "%.3f", number.doubleValue))
 }
 
 func fixed(_ value: Double?, places: Int = 1, width: Int = 0, suffix: String = "") -> String {

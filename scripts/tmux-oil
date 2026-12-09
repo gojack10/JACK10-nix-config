@@ -2191,7 +2191,7 @@ end
 -- - CODEX: ~/.pi/agent/codex-usage-state.json, pooled per plan the way Pi's
 --   quotaBuckets does (extensions/codex-quota-extension/store.ts).
 -- - CLAUDE: Anthropic's usage answer in ~/.claude/tmux-status/usage.json.
--- - GEMINI: agy's quota in ~/.gemini/tmux-status/quota.json.
+-- - GEMINI / AGY CLAUDE: agy's quota in ~/.gemini/tmux-status/quota.json.
 -- - ROOM: one row per plan; weekly balance at 10%/day and 5H vs even pace.
 -- Open agent chats keep those files current. This nvim also asks
 -- agent-quota-refresh, in the background, to read again any reading that is
@@ -2403,11 +2403,16 @@ end
 local function gemini_rows(now, windows)
   local saved, rows = read_json(vim.env.HOME .. "/.gemini/tmux-status/quota.json") or {}, {}
   usage.fetched.gemini = saved.fetchedAt
-  for _, window in ipairs({ { "5H", "gemini-5h" }, { "WEEK", "gemini-weekly" } }) do
-    local bucket = (saved.quota or {})[window[2]] or {}
+  for _, window in ipairs({
+    { "GEMINI", "5H", "gemini-5h" },
+    { "GEMINI", "WEEK", "gemini-weekly" },
+    { "AGY CLAUDE", "5H", "3p-5h" },
+    { "AGY CLAUDE", "WEEK", "3p-weekly" },
+  }) do
+    local bucket = (saved.quota or {})[window[3]] or {}
     local fraction = bucket.remaining_fraction
     if type(fraction) == "number" then
-      rows[#rows + 1] = reading_row("GEMINI", "GEMINI " .. window[1], window[1], 100 - fraction * 100,
+      rows[#rows + 1] = reading_row(window[1], window[1] .. " " .. window[2], window[2], 100 - fraction * 100,
         fraction < 1 and iso_ms(bucket.reset_time) or nil, saved.fetchedAt, now, windows)
     end
   end

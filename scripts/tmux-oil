@@ -2419,6 +2419,15 @@ local function gemini_rows(now, windows)
   return rows
 end
 
+local ROOM_ORDER = {
+  ["GEMINI"] = 1,
+  ["CLAUDE ALL"] = 2,
+  ["CODEX PRO"] = 3,
+  ["AGY CLAUDE"] = 4,
+  ["CODEX PLUS"] = 5,
+  ["CLAUDE FABLE"] = 6,
+}
+
 local function room_rows(windows)
   local plans = {}
   for _, window in ipairs(windows) do
@@ -2426,7 +2435,11 @@ local function room_rows(windows)
     plans[window.plan][window.kind] = window
   end
   local names = vim.tbl_keys(plans)
-  table.sort(names)
+  table.sort(names, function(a, b)
+    local ra, rb = ROOM_ORDER[a] or math.huge, ROOM_ORDER[b] or math.huge
+    if ra ~= rb then return ra < rb end
+    return a < b
+  end)
   local rows = { { { "ROOM", "TmuxOilGroup" }, { string.format("%10s  %8s", "WEEK 10%/D", "5H PACE"), DIM } } }
   for _, name in ipairs(names) do
     local week, short = plans[name].WEEK, plans[name]["5H"]
@@ -2519,8 +2532,9 @@ local function usage_lines(groups, columns)
       end
       return line
     end
+    local half = math.ceil((#room - 1) / 2)
     local folded = { pair(room[1], room[1]) }
-    for i = 2, #room, 2 do folded[#folded + 1] = pair(room[i], room[i + 1]) end
+    for i = 1, half do folded[#folded + 1] = pair(room[1 + i], room[1 + half + i]) end
     groups[#groups] = folded
     total = math.max(total, left_width + room_width)
   end

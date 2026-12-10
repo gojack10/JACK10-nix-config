@@ -71,7 +71,8 @@ local function clean_name(name)
 end
 M.clean_name = clean_name
 
--- A "# name" row starts a group; each session stores its group in @oil_group.
+-- A "# name" row starts a group; each session stores its group in @oil_group
+-- and the server's @oil_groups JSON list remembers header order and empty groups.
 local function validate_group(name)
   if type(name) ~= "string" or name == "" then
     fail("group headers need a name, like: # school")
@@ -86,10 +87,31 @@ local function validate_group(name)
 end
 M.validate_group = validate_group
 
--- Ungrouped items first, then each named group in order of its first item.
-local function bucket_by_group(items, group_of)
+local function decode_groups(encoded)
+  if not encoded or encoded == "" then return {} end
+  local ok, list = pcall(vim.json.decode, encoded)
+  if not ok or type(list) ~= "table" then return {} end
+  local groups, seen = {}, {}
+  for _, name in ipairs(list) do
+    if type(name) == "string" and name ~= "" and not seen[name] and pcall(validate_group, name) then
+      seen[name] = true
+      groups[#groups + 1] = name
+    end
+  end
+  return groups
+end
+
+-- Ungrouped items first, then seed_groups in order (keeping empty ones), then
+-- any remaining named group in order of its first item.
+local function bucket_by_group(items, group_of, seed_groups)
   local first = { group = "", items = {} }
   local buckets, result = { [""] = first }, { first }
+  for _, group in ipairs(seed_groups or {}) do
+    if group ~= "" and not buckets[group] then
+      buckets[group] = { group = group, items = {} }
+      result[#result + 1] = buckets[group]
+    end
+  end
   for _, item in ipairs(items) do
     local group = group_of(item) or ""
     if not buckets[group] then
@@ -142,7 +164,7 @@ local function split_row(line, source)
   return line:sub(1, tab - 1), line:sub(tab + 1)
 end
 
-local function model(rows)
+local function model(rows, stored_groups)
   if rows[1] and rows[1].rank then
     table.sort(rows, function(a, b)
       if a.rank ~= b.rank then return a.rank < b.rank end
@@ -152,7 +174,8 @@ local function model(rows)
   local result = {
     order = {}, server_order = {}, by_id = {}, parent_by_id = {},
     parent_option_by_id = {}, tree_prefix_by_id = {}, group_by_id = {},
-    display_group_by_id = {},
+    display_group_by_id = {}, groups = {},
+    stored_groups = vim.deepcopy(stored_groups or {}),
   }
   local raw_order, raw_parent = {}, {}
   for _, row in ipairs(rows) do
@@ -197,8 +220,10 @@ local function model(rows)
         child_prefix .. (last and "     " or " │   "), group)
     end
   end
-  local buckets = bucket_by_group(roots, function(id) return result.group_by_id[id] end)
+  local buckets = bucket_by_group(roots, function(id) return result.group_by_id[id] end,
+    result.stored_groups)
   for _, bucket in ipairs(buckets) do
+    if bucket.group ~= "" then result.groups[#result.groups + 1] = bucket.group end
     for _, id in ipairs(bucket.items) do
       append(id, "", "", bucket.group ~= "" and bucket.group or nil)
     end
@@ -209,21 +234,24 @@ end
 function M.parse_snapshot(output)
   if output:sub(-1) == "\n" then output = output:sub(1, -2) end
   if output == "" then return model({}) end
-  local rows = {}
+  local rows, stored_groups = {}, nil
   for _, line in ipairs(vim.split(output, "\n", { plain = true })) do
-    local rank, id, name, parent, group =
-      line:match("^(%d+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
+    local rank, id, name, parent, group, raw_groups =
+      line:match("^(%d+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
+    if not rank then rank, id, name, parent, group =
+      line:match("^(%d+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)$") end
     if not rank then rank, id, name, parent = line:match("^(%d+)\t([^\t]+)\t([^\t]*)\t([^\t]*)$") end
     if not rank then rank, id, name = line:match("^(%d+)\t([^\t]+)\t(.*)$") end
     if not rank then id, name = split_row(line, "snapshot") end
     if not id:match("^%$%d+$") then fail("invalid snapshot session ID " .. id) end
+    if stored_groups == nil and raw_groups then stored_groups = decode_groups(raw_groups) end
     rows[#rows + 1] = {
       id = id, name = validate_name(name), rank = tonumber(rank),
       parent = parent and parent:match("^%$%d+$") and parent or nil,
       group = group,
     }
   end
-  return model(rows)
+  return model(rows, stored_groups)
 end
 
 function M.argv(tail)
@@ -244,7 +272,7 @@ function M.snapshot()
   local rank = persistent_order and "#{session_order}" or "#{session_created}"
   return M.parse_snapshot(M.tmux({
     "list-sessions", "-F", rank
-      .. "\t#{session_id}\t#{session_name}\t#{@pi_subagent_parent_id}\t#{@oil_group}",
+      .. "\t#{session_id}\t#{session_name}\t#{@pi_subagent_parent_id}\t#{@oil_group}\t#{@oil_groups}",
   }))
 end
 
@@ -261,8 +289,11 @@ function M.parse_manifest(text, baseline)
     text = text:sub(1, -2)
   end
   -- group_by_* hold "" for rows above the first header (ungrouped).
-  local intent = { order = {}, existing = {}, new = {}, group_by_id = {}, group_by_new = {} }
-  local names = {}
+  local intent = {
+    order = {}, existing = {}, new = {},
+    group_by_id = {}, group_by_new = {}, groups = {},
+  }
+  local names, seen_groups = {}, {}
   if text == "" then
     return intent
   end
@@ -271,6 +302,11 @@ function M.parse_manifest(text, baseline)
     local marker, encoded_name = split_row(line, "manifest")
     if marker == "#" then
       group = decode_json_string(encoded_name, validate_group)
+      if seen_groups[group] then
+        fail("duplicate group header " .. group)
+      end
+      seen_groups[group] = true
+      intent.groups[#intent.groups + 1] = group
     else
       local name = decode_json_string(encoded_name)
       if names[name] then
@@ -337,6 +373,8 @@ local function copy_state(state)
     parent_option_by_id = vim.deepcopy(state.parent_option_by_id or {}),
     tree_prefix_by_id = vim.deepcopy(state.tree_prefix_by_id or {}),
     group_by_id = vim.deepcopy(state.group_by_id or {}),
+    groups = vim.deepcopy(state.groups or {}),
+    stored_groups = vim.deepcopy(state.stored_groups or {}),
   }
 end
 
@@ -577,6 +615,7 @@ function M.reconcile(baseline, intent, current)
     existing = vim.deepcopy(existing), new = vim.deepcopy(intent.new),
     kills = kills, group_by_id = vim.deepcopy(intent.group_by_id or {}),
     group_by_new = vim.deepcopy(intent.group_by_new or {}),
+    groups = intent.groups ~= nil and vim.deepcopy(intent.groups) or nil,
   }
 end
 
@@ -884,6 +923,8 @@ function M.apply(baseline, intent)
       move_before(expected, operation.id, operation.target)
     elseif operation.kind == "group" then
       expected.group_by_id[operation.id] = operation.group ~= "" and operation.group or nil
+    elseif operation.kind == "groups" then
+      expected.stored_groups = vim.deepcopy(operation.groups)
     elseif operation.kind == "create" then
       local after_create = M.snapshot()
       local created_id
@@ -952,6 +993,13 @@ function M.apply(baseline, intent)
           or { "set-option", "-t", id, "@oil_group", group }),
       }
     end
+  end
+  if intent.groups ~= nil and not vim.deep_equal(intent.groups, expected.stored_groups or {}) then
+    operations[#operations + 1] = {
+      kind = "groups", groups = vim.deepcopy(intent.groups),
+      argv = M.argv(#intent.groups == 0 and { "set-option", "-su", "@oil_groups" }
+        or { "set-option", "-s", "@oil_groups", vim.json.encode(intent.groups) }),
+    }
   end
   for index = first_group, #operations do execute(operations[index], index) end
 
@@ -1885,6 +1933,7 @@ end
 local function with_buffer_groups(result, current, created_ids)
   result.group_by_id = vim.deepcopy(current.group_by_id or {})
   result.group_by_new = vim.deepcopy(current.group_by_new or {})
+  result.groups = current.groups ~= nil and vim.deepcopy(current.groups) or nil
   for name, id in pairs(created_ids or {}) do
     if result.group_by_new[name] ~= nil then result.group_by_id[id] = result.group_by_new[name] end
   end
@@ -2072,9 +2121,9 @@ function M.save()
 end
 
 -- Buffer rows for a display order, with a "# name" header row opening each group.
-local function rows_with_headers(rows, group_of)
+local function rows_with_headers(rows, group_of, seed_groups)
   local result = {}
-  for _, bucket in ipairs(bucket_by_group(rows, group_of)) do
+  for _, bucket in ipairs(bucket_by_group(rows, group_of, seed_groups)) do
     if bucket.group ~= "" then result[#result + 1] = { marker = "#", name = "# " .. bucket.group } end
     vim.list_extend(result, bucket.items)
   end
@@ -2084,6 +2133,9 @@ end
 local function intent_matches_state(intent, state)
   local rows = intent.display_order or intent.order
   if #intent.new > 0 or #rows ~= #state.order then return false end
+  if intent.groups ~= nil and not vim.deep_equal(intent.groups, state.groups or {}) then
+    return false
+  end
   for index, row in ipairs(rows) do
     if row.marker ~= state.order[index] or row.name ~= state.by_id[row.marker] then
       return false
@@ -2117,7 +2169,7 @@ function M.refresh()
       local group = reconciled.group_by_id[row.marker]
       if group == nil then group = live.display_group_by_id[row.marker] end
       return group
-    end))
+    end, reconciled.groups))
     M.baseline = live
     vim.bo[M.buf].modified = not intent_matches_state(reconciled, live)
     M.pending_recovery = nil
@@ -2747,7 +2799,9 @@ function M.start()
   M.started_polls, M.completed_polls, M.overlapping_polls = 0, 0, 0
   local rows = {}
   for _, id in ipairs(M.baseline.order) do rows[#rows + 1] = { marker = id, name = M.baseline.by_id[id] } end
-  rows = rows_with_headers(rows, function(row) return M.baseline.display_group_by_id[row.marker] end)
+  rows = rows_with_headers(rows, function(row)
+    return M.baseline.display_group_by_id[row.marker]
+  end, M.baseline.groups)
   if identity and identity.buf == M.buf then
     identity.replace(rows)
   else

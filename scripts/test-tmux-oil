@@ -219,6 +219,9 @@ command('normal! dd')
 command('normal! GoMy Cool Rename\27')
 rejects('cleaned duplicate blocks save')
 command('normal! dd')
+command('normal! Go# my group\27')
+rejects('duplicate group header blocks save')
+command('normal! dd')
 io.stdout:write('PASS native raw-name editing, provenance, branches, ambiguity and undo\n')
 io.stdout:write('PASS clean_name fixes spaces to hyphens while keeping case and group headers\n')
 LUA
@@ -1888,6 +1891,45 @@ native('normal! Gccgpt6.2   chat\27')
 check(M.save(), 'spaced rename save failed')
 check(M.baseline.by_id[spaced_id] == "gpt6-2-chat",
   "spaced rename did not keep stable ID or clean to hyphens")
+-- Empty group headers persist in order, accept sessions later, and disappear only when deleted.
+native('normal! Go# chats\27')
+native('normal! Go# backlog\27')
+check(M.refresh(), 'refresh with unsaved empty headers failed')
+check(vim.bo[M.buf].modified, 'refresh cleared modified flag for unsaved empty headers')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(M.buf, 0, -1, false),
+  { "alpha", "created-by-plain-line", "gpt6-2-chat", "# chats", "# backlog" }),
+  'refresh lost unsaved empty headers')
+check(M.save(), 'empty headers save failed')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(M.buf, 0, -1, false),
+  { "alpha", "created-by-plain-line", "gpt6-2-chat", "# chats", "# backlog" }),
+  'empty headers disappeared on save')
+-- Reorder and rename empty headers, then add a session under the first one.
+native('normal! Gdd4GP')
+native('normal! 4Gcc# later\27')
+check(M.save(), 'empty header reorder/rename save failed')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(M.buf, 0, -1, false),
+  { "alpha", "created-by-plain-line", "gpt6-2-chat", "# later", "# chats" }),
+  'empty header reorder/rename did not persist')
+native('normal! Gounder chats\27')
+check(M.save(), 'create under empty header failed')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(M.buf, 0, -1, false),
+  { "alpha", "created-by-plain-line", "gpt6-2-chat", "# later", "# chats", "under-chats" }),
+  'session created under empty header did not land in that group')
+-- Move session out of "# chats" and verify "# chats" stays as an empty header.
+native('normal! Gddggp')
+check(M.save(), 'moving last session out of group failed')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(M.buf, 0, -1, false),
+  { "alpha", "under-chats", "created-by-plain-line", "gpt6-2-chat", "# later", "# chats" }),
+  'emptying a group removed its header')
+-- Delete both headers and verify @oil_groups is cleared cleanly.
+native('normal! Gdd')
+native('normal! Gdd')
+check(M.save(), 'deleting empty headers failed')
+check(vim.deep_equal(vim.api.nvim_buf_get_lines(M.buf, 0, -1, false),
+  { "alpha", "under-chats", "created-by-plain-line", "gpt6-2-chat" }),
+  'deleted empty headers remained')
+check(control({ "display-message", "-p", "#{@oil_groups}" }):gsub("%s+$", "") == "",
+  'deleting all headers did not unset @oil_groups')
 local error_count = #vim.fn.glob(vim.env.TMUX_OIL_ERROR_DIR .. "/*.log", false, true)
 native('normal! Goalpha\27')
 local write_ok, write_error = pcall(vim.cmd, "write")
@@ -1934,6 +1976,7 @@ for _, result in ipairs({
   "PASS :wq stops timer and in-flight poll before final reread",
   "PASS plain new line creates a session on save",
   "PASS spaced session names autofix to hyphens while preserving case and stable ID",
+  "PASS empty group headers persist in order until deleted",
   "PASS blank lines are ignored on save",
   "PASS validation error explains raw-name row editing",
   "PASS failed save remains open",

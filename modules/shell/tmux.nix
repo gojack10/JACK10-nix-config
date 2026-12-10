@@ -83,20 +83,36 @@ let
     esac
   '';
 
-  # tmux-resurrect does not save session options, so tmux-oil's @oil_group
-  # tags are carried across server restarts by session name.
+  # tmux-resurrect does not save session or server user options, so tmux-oil's
+  # @oil_group tags and @oil_groups header list are carried across restarts.
   oilGroupsFile = ''"''${XDG_STATE_HOME:-$HOME/.local/state}/tmux-oil/groups.tsv"'';
+  oilGroupOrderFile = ''"''${XDG_STATE_HOME:-$HOME/.local/state}/tmux-oil/group-order.json"'';
   saveOilGroups = pkgs.writeShellScript "tmux-oil-save-groups" ''
     set -euo pipefail
     file=${oilGroupsFile}
+    order_file=${oilGroupOrderFile}
     mkdir -p "$(dirname "$file")"
     ${config.programs.tmux.package}/bin/tmux list-sessions -F "#{session_name}"$'\t'"#{@oil_group}" \
       | awk -F '\t' '$2 != ""' > "$file.tmp"
     mv "$file.tmp" "$file"
+    order=$(${config.programs.tmux.package}/bin/tmux show-option -sv @oil_groups 2>/dev/null || true)
+    if [ -n "$order" ]; then
+      printf '%s\n' "$order" > "$order_file.tmp"
+      mv "$order_file.tmp" "$order_file"
+    else
+      rm -f "$order_file"
+    fi
   '';
   restoreOilGroups = pkgs.writeShellScript "tmux-oil-restore-groups" ''
     set -euo pipefail
     file=${oilGroupsFile}
+    order_file=${oilGroupOrderFile}
+    if [ -f "$order_file" ]; then
+      order=$(cat "$order_file")
+      if [ -n "$order" ]; then
+        ${config.programs.tmux.package}/bin/tmux set-option -s @oil_groups "$order" 2>/dev/null || true
+      fi
+    fi
     [ -f "$file" ] || exit 0
     while IFS=$'\t' read -r name group; do
       # Sessions saved earlier may no longer exist.

@@ -64,10 +64,12 @@ local function validate_name(name)
 end
 M.validate_name = validate_name
 
--- tmux reads targets as session:window.pane, so a typed ':' or '.' becomes '-'.
+-- tmux reads targets as session:window.pane, and session names shouldn't have
+-- spaces: trim outer spaces and turn ':', '.', and space runs into '-'.
 local function clean_name(name)
-  return (name:gsub("[:.]", "-"))
+  return (name:match("^ *(.-) *$"):gsub("[:.]", "-"):gsub(" *%- *", "-"):gsub(" +", "-"))
 end
+M.clean_name = clean_name
 
 -- A "# name" row starts a group; each session stores its group in @oil_group.
 local function validate_group(name)
@@ -1804,15 +1806,18 @@ local function editor_manifest(lines)
     if not id then fail("missing row identity") end
     if id == "+" and line:sub(1, 1) == "#" then
       encoded[#encoded + 1] = "#\t" .. vim.json.encode(validate_group(line:match("^#%s*(.-)%s*$")))
-    elseif id ~= "+" and line:sub(1, 1) == "#" and line ~= M.baseline.by_id[id] then
-      fail("session names can't start with '#'; '#' lines are group headers")
-    elseif id == "+" and line == "" and row ~= placeholder then
-      fail("new rows need a session name; fill it in or delete the row (dd)")
-    elseif id ~= "+" or line ~= "" then
-      if id ~= "+" and not M.baseline.by_id[id] then
-        fail("session " .. id .. " no longer exists in the saved baseline; undo cannot restore killed processes")
+    else
+      local cleaned = clean_name(line)
+      if cleaned:sub(1, 1) == "#" and (id == "+" or line ~= M.baseline.by_id[id]) then
+        fail("session names can't start with '#'; '#' lines are group headers")
+      elseif id == "+" and cleaned == "" and row ~= placeholder then
+        fail("new rows need a session name; fill it in or delete the row (dd)")
+      elseif id ~= "+" or cleaned ~= "" then
+        if id ~= "+" and not M.baseline.by_id[id] then
+          fail("session " .. id .. " no longer exists in the saved baseline; undo cannot restore killed processes")
+        end
+        encoded[#encoded + 1] = id .. "\t" .. vim.json.encode(validate_name(cleaned))
       end
-      encoded[#encoded + 1] = id .. "\t" .. vim.json.encode(validate_name(clean_name(line)))
     end
   end
   return table.concat(encoded, "\n")

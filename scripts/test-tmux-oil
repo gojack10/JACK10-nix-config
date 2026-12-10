@@ -194,9 +194,37 @@ vim.api.nvim_feedkeys(':rundo ' .. vim.fn.fnameescape(undofile) .. '\r', 'xt', f
 rejects('interactive imported undo history')
 assert(M.accept_live()); ids({'$1','$2','$3'}, 'accept live after imported history')
 command('normal! ggx'); ids({'$1','$2','$3'}, 'edit after accepting live')
+assert(M.clean_name('my cool chat') == 'my-cool-chat', 'clean_name spaces')
+assert(M.clean_name('My Cool Chat') == 'My-Cool-Chat', 'clean_name preserves case')
+assert(M.clean_name('  my   cool   chat  ') == 'my-cool-chat', 'clean_name trims and collapses')
+assert(M.clean_name('foo - bar') == 'foo-bar', 'clean_name collapses spaces around dash')
+assert(M.clean_name('foo: bar') == 'foo-bar', 'clean_name colon plus space')
+assert(M.clean_name('gpt6.2') == 'gpt6-2', 'clean_name dot')
+assert(M.clean_name('a--b') == 'a--b', 'clean_name preserves double dash')
+assert(M.clean_name('   ') == '', 'clean_name spaces only')
+assert(M.accept_live())
+command('normal! ggcc  My   Cool Rename  \27')
+command('normal! Go# my group\27')
+command('normal! Go  new   chat  \27')
+local cleaned_intent = M.editor_intent()
+assert(cleaned_intent.existing['$1'] == 'My-Cool-Rename', 'spaced rename cleaned')
+assert(cleaned_intent.new[1] == 'new-chat', 'spaced create cleaned')
+assert(cleaned_intent.group_by_new['new-chat'] == 'my group', 'group header keeps spaces')
+command('normal! Go   \27')
+rejects('spaces-only new row blocks save')
+command('normal! dd')
+command('normal! Go #bad\27')
+rejects('leading-space hash row blocks save')
+command('normal! dd')
+command('normal! GoMy Cool Rename\27')
+rejects('cleaned duplicate blocks save')
+command('normal! dd')
 io.stdout:write('PASS native raw-name editing, provenance, branches, ambiguity and undo\n')
+io.stdout:write('PASS clean_name fixes spaces to hyphens while keeping case and group headers\n')
 LUA
   TMUX_OIL_TMUX_BIN=tmux TMUX_OIL_SOCKET="$tmp/no-server" TMUX_OIL_PERSISTENT_ORDER=1 \
+    TMUX_OIL_SHARED_CONFIG="$PWD/modules/editor/files/shared.lua" \
+    TMUX_OIL_TREE_MENU_CONFIG="$PWD/modules/editor/files/tree-menu-specific.lua" \
     TMUX_OIL_TEST_LUA="$tmp/native.lua" TMUX_OIL_ERROR_DIR="$tmp/errors" \
     nvim --clean -u NONE -i NONE --headless --cmd "lua dofile('$tmp/init.lua')"
 }
@@ -1846,8 +1874,22 @@ pcall(vim.cmd, "write")
 check(tostring(M.last_error):find('new rows need a session name', 1, true) ~= nil,
   'blank new row did not block save')
 native('normal! dd')
+native('normal! Go   \27')
+pcall(vim.cmd, "write")
+check(tostring(M.last_error):find('new rows need a session name', 1, true) ~= nil,
+  'spaces-only new row did not block save')
+native('normal! dd')
+native('normal! Go  My   Cool Chat  \27')
+check(M.save(), 'spaced create save failed')
+check(vim.tbl_contains(vim.tbl_values(M.baseline.by_id), "My-Cool-Chat"),
+  "spaced new row did not create kebab-cased session")
+local spaced_id = id_named("My-Cool-Chat")
+native('normal! Gccgpt6.2   chat\27')
+check(M.save(), 'spaced rename save failed')
+check(M.baseline.by_id[spaced_id] == "gpt6-2-chat",
+  "spaced rename did not keep stable ID or clean to hyphens")
 local error_count = #vim.fn.glob(vim.env.TMUX_OIL_ERROR_DIR .. "/*.log", false, true)
-native('normal! Gobad:name\27')
+native('normal! Goalpha\27')
 local write_ok, write_error = pcall(vim.cmd, "write")
 local helpful_error = tostring(M.last_error)
 check(write_ok, "failed save rethrew a BufWriteCmd error: " .. tostring(write_error))
@@ -1891,6 +1933,7 @@ for _, result in ipairs({
   "PASS overlapping polls are suppressed or coalesced",
   "PASS :wq stops timer and in-flight poll before final reread",
   "PASS plain new line creates a session on save",
+  "PASS spaced session names autofix to hyphens while preserving case and stable ID",
   "PASS blank lines are ignored on save",
   "PASS validation error explains raw-name row editing",
   "PASS failed save remains open",

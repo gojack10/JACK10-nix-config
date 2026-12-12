@@ -150,8 +150,8 @@ in {
       src = pkgs.fetchFromGitHub {
         owner = "gojack10";
         repo = "tmux";
-        rev = "419c08e28ca9a310e884fefc4924a4b7a51195ff"; # 3.8 + session UI and late-reply fixes
-        hash = "sha256-RxzG/GqKhU4sGZbynbIdvgDEQwgregjHQIlktZX6MVw=";
+        rev = "96407f5c124e3b54c8c8ed747d3d366f900bf82a"; # 3.8 + session UI, late-reply, and popup resize fixes
+        hash = "sha256-FRZc92ngZaGYKg1FqMsw4EYi+8WW47aGS8VTV/Teq5c=";
       };
       patches = [];
       # Upstream recommends jemalloc for macOS allocation correctness.

@@ -60,6 +60,39 @@ let
     };
   };
 
+  riftCompanion = pkgs.stdenv.mkDerivation {
+    pname = "rift-companion";
+    version = "0.1.0";
+
+    src = builtins.path {
+      path = ../../scripts/system/rift-companion.m;
+      name = "rift-companion.m";
+    };
+    dontUnpack = true;
+
+    buildPhase = ''
+      runHook preBuild
+      $CC -O2 -Wall -Wextra -fobjc-arc \
+        -framework AppKit \
+        -framework ApplicationServices \
+        -framework CoreGraphics \
+        -framework CoreFoundation \
+        "$src" -o rift-companion
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 rift-companion "$out/bin/rift-companion"
+      runHook postInstall
+    '';
+
+    meta = {
+      description = "Rift companion for fullscreen menu bar hiding and minimized window restore";
+      platforms = lib.platforms.darwin;
+    };
+  };
+
   riftConfig = ''
     # Managed by Home Manager (modules/darwin/rift.nix)
     # Port of the 10top Sway setup (modules/wayland/sway.nix + mouse.nix)
@@ -86,7 +119,9 @@ let
       "com.apple.Spotlight",
       "com.abueammar.tinycast",
     ]
-    run_on_start = []
+    run_on_start = [
+      "${riftCompanion}/bin/rift-companion daemon ${rift}/bin/rift-cli",
+    ]
     hot_reload = true
 
     [settings.layout]
@@ -152,7 +187,7 @@ let
     default_workspace = 0
     auto_assign_windows = true
     preserve_focus_per_workspace = true
-    restore_windows_to_active_workspace = false
+    restore_windows_to_active_workspace = true
     workspace_auto_back_and_forth = false
     switch_back_when_empty = false
     prevent_wrapping = false
@@ -174,8 +209,9 @@ let
     "Alt + Enter" = { exec = ["/usr/bin/open", "-na", "${pkgs.ghostty-bin}/Applications/Ghostty.app"] }
     "Alt + D" = { exec = ["/usr/bin/open", "${tinycast}/Applications/Tinycast.app"] }
     "Alt + Shift + Q" = "close_window"
-    "Alt + F" = "toggle_fullscreen_within_gaps"
-    "Alt + Shift + F" = "toggle_fullscreen"
+    "Alt + F" = "toggle_fullscreen"
+    "Alt + Shift + F" = "toggle_fullscreen_within_gaps"
+    "Alt + U" = { exec = ["${riftCompanion}/bin/rift-companion", "unminimize"] }
     "Alt + E" = "toggle_orientation"
     "Alt + W" = "toggle_stack"
     "Alt + Shift + Space" = "toggle_window_floating"
@@ -251,6 +287,7 @@ in
 lib.mkIf (hostname == "m5-max") {
   home.packages = [
     rift
+    riftCompanion
     tinycast
     pkgs.jankyborders
   ];

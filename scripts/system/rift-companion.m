@@ -1,0 +1,719 @@
+// rift-companion.m — native macOS helper for Rift window manager:
+// 1. Auto-hides the macOS menu bar whenever the active Rift workspace has a
+//    fullscreen window (`toggle_fullscreen`), and restores it immediately on
+//    un-fullscreen or switching to a non-fullscreen workspace.
+// 2. Tracks each window's Rift workspace and automatically unminimizes minimized
+//    windows (e.g. Wine fullscreen games minimized on focus loss) when you
+//    switch back to their workspace, plus provides an instant `unminimize`
+//    rescue command (`Option+U`).
+//
+// Spawned by Rift (`run_on_start` and keymap `exec`) so it inherits Rift.app's
+// TCC Accessibility approval without requiring a separate Privacy entry.
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <dlfcn.h>
+#import <fcntl.h>
+#import <signal.h>
+#import <sys/event.h>
+#import <sys/file.h>
+#import <unistd.h>
+
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *out) __attribute__((weak_import));
+
+typedef int32_t (*SLSMainConnectionIDFn)(void);
+typedef int32_t (*SLSGetMenuBarAutohideEnabledFn)(int32_t cid, uint8_t *enabled);
+typedef int32_t (*SLSSetMenuBarAutohideEnabledFn)(int32_t cid, bool enabled);
+
+static SLSMainConnectionIDFn gSLSMainConnectionID = NULL;
+static SLSGetMenuBarAutohideEnabledFn gSLSGetMenuBarAutohideEnabled = NULL;
+static SLSSetMenuBarAutohideEnabledFn gSLSSetMenuBarAutohideEnabled = NULL;
+
+static FILE *gLogFile = NULL;
+static BOOL gWeHidMenuBar = NO;
+static int gPidLockFd = -1;
+static char gPidPath[256] = {0};
+static pid_t gSubscribeChildPid = -1;
+
+static void openLog(void) {
+    NSString *logPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/rift-companion.log"];
+    gLogFile = fopen(logPath.fileSystemRepresentation, "a");
+    if (gLogFile) {
+        setvbuf(gLogFile, NULL, _IOLBF, 0);
+    }
+}
+
+static void logMsg(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void logMsg(NSString *fmt, ...) {
+    if (!gLogFile) return;
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+
+    time_t now = time(NULL);
+    struct tm tmNow;
+    localtime_r(&now, &tmNow);
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmNow);
+    fprintf(gLogFile, "[%s] [pid=%d] %s\n", ts, getpid(), msg.UTF8String);
+}
+
+static BOOL loadSkyLight(void) {
+    void *handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
+    if (!handle) {
+        logMsg(@"failed to dlopen SkyLight: %s", dlerror());
+        return NO;
+    }
+    gSLSMainConnectionID = (SLSMainConnectionIDFn)dlsym(handle, "SLSMainConnectionID");
+    gSLSGetMenuBarAutohideEnabled = (SLSGetMenuBarAutohideEnabledFn)dlsym(handle, "SLSGetMenuBarAutohideEnabled");
+    gSLSSetMenuBarAutohideEnabled = (SLSSetMenuBarAutohideEnabledFn)dlsym(handle, "SLSSetMenuBarAutohideEnabled");
+    return gSLSMainConnectionID && gSLSGetMenuBarAutohideEnabled && gSLSSetMenuBarAutohideEnabled;
+}
+
+static BOOL getMenuBarHidden(void) {
+    if (!gSLSMainConnectionID || !gSLSGetMenuBarAutohideEnabled) return NO;
+    uint8_t hidden = 0;
+    gSLSGetMenuBarAutohideEnabled(gSLSMainConnectionID(), &hidden);
+    return hidden != 0;
+}
+
+static void setMenuBarHidden(BOOL hide) {
+    if (!gSLSMainConnectionID || !gSLSSetMenuBarAutohideEnabled) return;
+    CFPreferencesSetValue(
+        CFSTR("_HIHideMenuBar"),
+        hide ? kCFBooleanTrue : kCFBooleanFalse,
+        kCFPreferencesAnyApplication,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyHost
+    );
+    CFPreferencesSynchronize(
+        kCFPreferencesAnyApplication,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyHost
+    );
+    gSLSSetMenuBarAutohideEnabled(gSLSMainConnectionID(), hide ? true : false);
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDistributedCenter(),
+        CFSTR("AppleInterfaceMenuBarHidingChangedNotification"),
+        NULL,
+        NULL,
+        true
+    );
+}
+
+static void activateApp(NSRunningApplication *app) {
+    if (!app) return;
+    if (app.isHidden) {
+        [app unhide];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [app activateWithOptions:(NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps)];
+#pragma clang diagnostic pop
+}
+
+static void shutdownCleanly(NSString *reason) {
+    logMsg(@"shutting down (%@)", reason);
+    if (gWeHidMenuBar) {
+        logMsg(@"restoring menu bar on exit");
+        setMenuBarHidden(NO);
+        gWeHidMenuBar = NO;
+    }
+    if (gSubscribeChildPid > 0) {
+        kill(gSubscribeChildPid, SIGTERM);
+        gSubscribeChildPid = -1;
+    }
+    if (gPidLockFd >= 0) {
+        close(gPidLockFd);
+        gPidLockFd = -1;
+    }
+    if (gPidPath[0] != '\0') {
+        unlink(gPidPath);
+    }
+    exit(0);
+}
+
+static BOOL isWineApp(NSRunningApplication *app) {
+    NSString *name = app.localizedName.lowercaseString ?: @"";
+    NSString *bundle = app.bundleIdentifier.lowercaseString ?: @"";
+    NSString *execPath = app.executableURL.path.lowercaseString ?: @"";
+    return [name containsString:@"wine"]
+        || [bundle containsString:@"wine"]
+        || [execPath containsString:@"wine"]
+        || [name containsString:@"crossover"]
+        || [bundle containsString:@"crossover"];
+}
+
+static CGWindowID axWindowServerId(AXUIElementRef win) {
+    if (_AXUIElementGetWindow == NULL) return 0;
+    CGWindowID wid = 0;
+    if (_AXUIElementGetWindow(win, &wid) == kAXErrorSuccess) {
+        return wid;
+    }
+    return 0;
+}
+
+// Collect all candidate PIDs that might own macOS windows (including Wine
+// preloaders and accessory helper processes).
+static NSSet<NSNumber *> *allWindowOwnerPids(void) {
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        if (app.processIdentifier > 0 && app.activationPolicy != NSApplicationActivationPolicyProhibited) {
+            [pids addObject:@(app.processIdentifier)];
+        }
+    }
+    CFArrayRef cgList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (cgList) {
+        NSArray *windows = (__bridge NSArray *)cgList;
+        for (NSDictionary *entry in windows) {
+            NSNumber *layer = entry[(id)kCGWindowLayer];
+            NSNumber *pidNum = entry[(id)kCGWindowOwnerPID];
+            if (layer && layer.intValue == 0 && pidNum && pidNum.intValue > 0) {
+                [pids addObject:pidNum];
+            }
+        }
+        CFRelease(cgList);
+    }
+    return pids;
+}
+
+// Unminimize minimized AX windows for `pid`. If `allowedWsids` is non-nil, only
+// windows whose CGWindowID is in `allowedWsids` (or has no CGWindowID) are restored.
+static NSInteger unminimizeWindowsForPid(pid_t pid, NSSet<NSNumber *> *allowedWsids, BOOL unhideIfWine) {
+    NSInteger restored = 0;
+    AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+    if (!axApp) return 0;
+
+    CFTypeRef windowsRef = NULL;
+    AXError err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &windowsRef);
+    if (err == kAXErrorSuccess && windowsRef && CFGetTypeID(windowsRef) == CFArrayGetTypeID()) {
+        NSArray *axWindows = (__bridge NSArray *)windowsRef;
+        for (id winObj in axWindows) {
+            AXUIElementRef win = (__bridge AXUIElementRef)winObj;
+            if (allowedWsids != nil) {
+                CGWindowID wid = axWindowServerId(win);
+                if (wid != 0 && ![allowedWsids containsObject:@(wid)]) {
+                    continue;
+                }
+            }
+            CFTypeRef minRef = NULL;
+            if (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess && minRef) {
+                BOOL isMin = (CFGetTypeID(minRef) == CFBooleanGetTypeID()) && CFBooleanGetValue((CFBooleanRef)minRef);
+                CFRelease(minRef);
+                if (isMin) {
+                    AXError setErr = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
+                    if (setErr == kAXErrorSuccess) {
+                        AXUIElementPerformAction(win, kAXRaiseAction);
+                        restored++;
+                    } else {
+                        logMsg(@"failed to unminimize window for pid=%d err=%d", pid, (int)setErr);
+                    }
+                }
+            }
+        }
+    }
+    if (windowsRef) CFRelease(windowsRef);
+    CFRelease(axApp);
+
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (restored > 0 && app) {
+        activateApp(app);
+    } else if (restored == 0 && unhideIfWine && app && app.isHidden && isWineApp(app)) {
+        activateApp(app);
+        restored++;
+    }
+    return restored;
+}
+
+static NSInteger unminimizeAll(void) {
+    if (!AXIsProcessTrusted()) {
+        logMsg(@"unminimize: AXIsProcessTrusted() == NO");
+    }
+    NSInteger total = 0;
+    NSSet<NSNumber *> *pids = allWindowOwnerPids();
+    for (NSNumber *pidNum in pids) {
+        pid_t pid = pidNum.intValue;
+        if (pid == getpid()) continue;
+        NSInteger n = unminimizeWindowsForPid(pid, nil, NO);
+        if (n > 0) {
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            logMsg(@"unminimized %ld window(s) for pid=%d (%@)", (long)n, pid, app.localizedName ?: @"?");
+            total += n;
+        }
+    }
+    if (total == 0) {
+        // Fallback: if a Wine app was hidden (Cmd+H / app hide) rather than miniaturized.
+        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+            if (app.isHidden && isWineApp(app)) {
+                activateApp(app);
+                logMsg(@"unhid Wine app pid=%d (%@)", app.processIdentifier, app.localizedName ?: @"?");
+                total++;
+            }
+        }
+    }
+    return total;
+}
+
+static id runRiftQueryJSON(NSString *riftCliPath, NSArray<NSString *> *args) {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:riftCliPath];
+    task.arguments = args;
+    NSPipe *outPipe = [NSPipe pipe];
+    NSPipe *errPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = errPipe;
+
+    NSError *launchErr = nil;
+    if (![task launchAndReturnError:&launchErr]) {
+        logMsg(@"failed to launch %@ %@: %@", riftCliPath, args, launchErr);
+        return nil;
+    }
+    NSData *data = [outPipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus != 0 || data.length == 0) {
+        return nil;
+    }
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+}
+
+static BOOL containerTreeHasFullscreen(NSDictionary *node) {
+    if (![node isKindOfClass:[NSDictionary class]]) return NO;
+    NSNumber *isFs = node[@"is_fullscreen"];
+    if ([isFs isKindOfClass:[NSNumber class]] && isFs.boolValue) {
+        return YES;
+    }
+    NSArray *children = node[@"children"];
+    if ([children isKindOfClass:[NSArray class]]) {
+        for (id child in children) {
+            if ([child isKindOfClass:[NSDictionary class]] && containerTreeHasFullscreen(child)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL layoutDictHasFullscreen(NSDictionary *layout, NSString *riftCliPath) {
+    if (![layout isKindOfClass:[NSDictionary class]]) return NO;
+    if (containerTreeHasFullscreen(layout[@"container_tree"])) {
+        return YES;
+    }
+    NSArray *floating = layout[@"floating_windows"];
+    if ([floating isKindOfClass:[NSArray class]] && floating.count > 0) {
+        // Rift's layout snapshot lists floating window IDs without fullscreen flags;
+        // check whether any floating window fills the active display frame.
+        NSArray *displays = runRiftQueryJSON(riftCliPath, @[@"query", @"displays"]);
+        NSArray *windows = runRiftQueryJSON(riftCliPath, @[@"query", @"windows"]);
+        NSDictionary *activeDisplay = nil;
+        if ([displays isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *d in displays) {
+                if ([d[@"is_active_context"] boolValue] || [d[@"is_active_space"] boolValue]) {
+                    activeDisplay = d;
+                    break;
+                }
+            }
+            if (!activeDisplay && displays.count > 0) activeDisplay = displays[0];
+        }
+        NSDictionary *dispSize = activeDisplay[@"frame"][@"size"];
+        double dispW = [dispSize[@"width"] doubleValue];
+        double dispH = [dispSize[@"height"] doubleValue];
+        if (dispW > 0 && dispH > 0 && [windows isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *w in windows) {
+                if (![w[@"is_floating"] boolValue]) continue;
+                NSDictionary *sz = w[@"frame"][@"size"];
+                double ww = [sz[@"width"] doubleValue];
+                double wh = [sz[@"height"] doubleValue];
+                if (ww >= dispW - 2.0 && wh >= dispH - 2.0) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+@interface CompanionDaemon : NSObject
+@property (nonatomic, copy) NSString *riftCliPath;
+@property (nonatomic, strong) dispatch_queue_t workQueue;
+// Exact window tracking: CGWindowID -> @{ @"pid": NSNumber, @"ws": NSString }
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSDictionary *> *wsidRecords;
+// Fallback for apps whose windows were never managed by Rift (e.g. Wine fullscreen).
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *unmanagedPidToWorkspace;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *managedPids;
+@property (nonatomic, copy) NSString *activeWorkspaceName;
+@end
+
+@implementation CompanionDaemon
+
+- (instancetype)initWithRiftCliPath:(NSString *)path {
+    self = [super init];
+    if (self) {
+        _riftCliPath = [path copy];
+        _workQueue = dispatch_queue_create("com.jack.rift-companion.work", DISPATCH_QUEUE_SERIAL);
+        _wsidRecords = [NSMutableDictionary dictionary];
+        _unmanagedPidToWorkspace = [NSMutableDictionary dictionary];
+        _managedPids = [NSMutableSet set];
+    }
+    return self;
+}
+
+- (void)applyMenuBarDesiredHidden:(BOOL)shouldHide {
+    BOOL currentlyHidden = getMenuBarHidden();
+    if (shouldHide) {
+        if (!currentlyHidden) {
+            setMenuBarHidden(YES);
+            gWeHidMenuBar = YES;
+            logMsg(@"hid menu bar (workspace=%@ fullscreen=YES)", self.activeWorkspaceName ?: @"?");
+        }
+    } else {
+        if (gWeHidMenuBar && currentlyHidden) {
+            setMenuBarHidden(NO);
+            gWeHidMenuBar = NO;
+            logMsg(@"restored menu bar (workspace=%@ fullscreen=NO)", self.activeWorkspaceName ?: @"?");
+        } else if (!currentlyHidden) {
+            gWeHidMenuBar = NO;
+        }
+    }
+}
+
+- (void)syncMenuBarWithLayout:(NSDictionary *)layoutOrNil {
+    NSDictionary *layout = layoutOrNil;
+    if (![layout isKindOfClass:[NSDictionary class]]) {
+        layout = runRiftQueryJSON(self.riftCliPath, @[@"query", @"layout"]);
+    }
+    if (![layout isKindOfClass:[NSDictionary class]]) return;
+    if (layout[@"is_active_workspace"] && ![layout[@"is_active_workspace"] boolValue]) {
+        return;
+    }
+    BOOL hasFullscreen = layoutDictHasFullscreen(layout, self.riftCliPath);
+    [self applyMenuBarDesiredHidden:hasFullscreen];
+}
+
+- (void)pruneDeadPids {
+    NSArray<NSNumber *> *wsids = self.wsidRecords.allKeys;
+    for (NSNumber *wsid in wsids) {
+        NSNumber *pidNum = self.wsidRecords[wsid][@"pid"];
+        if (!pidNum || (kill(pidNum.intValue, 0) != 0 && errno == ESRCH)) {
+            [self.wsidRecords removeObjectForKey:wsid];
+        }
+    }
+    NSArray<NSNumber *> *unmanaged = self.unmanagedPidToWorkspace.allKeys;
+    for (NSNumber *pidNum in unmanaged) {
+        if (kill(pidNum.intValue, 0) != 0 && errno == ESRCH) {
+            [self.unmanagedPidToWorkspace removeObjectForKey:pidNum];
+        }
+    }
+    NSMutableSet<NSNumber *> *deadManaged = [NSMutableSet set];
+    for (NSNumber *pidNum in self.managedPids) {
+        if (kill(pidNum.intValue, 0) != 0 && errno == ESRCH) {
+            [deadManaged addObject:pidNum];
+        }
+    }
+    [self.managedPids minusSet:deadManaged];
+}
+
+- (void)refreshWorkspaceMap {
+    NSArray *workspaces = runRiftQueryJSON(self.riftCliPath, @[@"query", @"workspaces"]);
+    if (![workspaces isKindOfClass:[NSArray class]]) return;
+
+    [self pruneDeadPids];
+
+    for (NSDictionary *ws in workspaces) {
+        NSString *wsName = ws[@"name"];
+        if (![wsName isKindOfClass:[NSString class]]) continue;
+        if ([ws[@"is_active"] boolValue] && [ws[@"is_focused"] boolValue]) {
+            self.activeWorkspaceName = wsName;
+        }
+        NSArray *windows = ws[@"windows"];
+        if ([windows isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *win in windows) {
+                NSNumber *pidNum = win[@"id"][@"pid"];
+                NSNumber *wsidNum = win[@"window_server_id"];
+                if ([pidNum isKindOfClass:[NSNumber class]] && pidNum.intValue > 0) {
+                    [self.managedPids addObject:pidNum];
+                    [self.unmanagedPidToWorkspace removeObjectForKey:pidNum];
+                    if ([wsidNum isKindOfClass:[NSNumber class]] && wsidNum.unsignedIntValue > 0) {
+                        self.wsidRecords[wsidNum] = @{ @"pid": pidNum, @"ws": wsName };
+                    }
+                }
+            }
+        }
+    }
+}
+
+- (void)unminimizeForWorkspace:(NSString *)workspaceName {
+    if (!workspaceName) return;
+    [self pruneDeadPids];
+
+    // Group managed window IDs belonging to `workspaceName` by PID.
+    NSMutableDictionary<NSNumber *, NSMutableSet<NSNumber *> *> *pidToWsids = [NSMutableDictionary dictionary];
+    for (NSNumber *wsid in self.wsidRecords.allKeys) {
+        NSDictionary *rec = self.wsidRecords[wsid];
+        if ([rec[@"ws"] isEqualToString:workspaceName]) {
+            NSNumber *pidNum = rec[@"pid"];
+            if (!pidToWsids[pidNum]) {
+                pidToWsids[pidNum] = [NSMutableSet set];
+            }
+            [pidToWsids[pidNum] addObject:wsid];
+        }
+    }
+
+    for (NSNumber *pidNum in pidToWsids.allKeys) {
+        pid_t pid = pidNum.intValue;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        // Wine fullscreen transitions can replace the backing CGWindowID; restore any
+        // minimized window on a Wine process assigned to this workspace.
+        NSSet<NSNumber *> *allowed = (app && isWineApp(app)) ? nil : pidToWsids[pidNum];
+        NSInteger n = unminimizeWindowsForPid(pid, allowed, YES);
+        if (n > 0) {
+            logMsg(@"auto-restored %ld minimized window(s) for pid=%d (%@) on workspace %@",
+                   (long)n, pid, app.localizedName ?: @"?", workspaceName);
+        }
+    }
+
+    // Also restore any unmanaged app (e.g. Wine exclusive-fullscreen game) last seen on `workspaceName`.
+    for (NSNumber *pidNum in self.unmanagedPidToWorkspace.allKeys) {
+        if ([self.unmanagedPidToWorkspace[pidNum] isEqualToString:workspaceName]) {
+            pid_t pid = pidNum.intValue;
+            NSInteger n = unminimizeWindowsForPid(pid, nil, YES);
+            if (n > 0) {
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                logMsg(@"auto-restored %ld unmanaged minimized window(s) for pid=%d (%@) on workspace %@",
+                       (long)n, pid, app.localizedName ?: @"?", workspaceName);
+            }
+        }
+    }
+}
+
+- (void)handleRiftEvent:(NSDictionary *)event {
+    NSString *type = event[@"type"];
+    if (![type isKindOfClass:[NSString class]]) return;
+
+    if ([type isEqualToString:@"workspace_changed"]) {
+        NSString *wsName = event[@"workspace_name"];
+        if ([wsName isKindOfClass:[NSString class]]) {
+            self.activeWorkspaceName = wsName;
+        }
+        [self syncMenuBarWithLayout:nil];
+        [self refreshWorkspaceMap];
+        NSString *targetWs = [self.activeWorkspaceName copy];
+        // Wait briefly for Rift's workspace switch unpark to settle so
+        // deminiaturized windows land cleanly on and hold focus in targetWs.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), self.workQueue, ^{
+            if (targetWs && [self.activeWorkspaceName isEqualToString:targetWs]) {
+                [self unminimizeForWorkspace:targetWs];
+            }
+        });
+    } else if ([type isEqualToString:@"layout_changed"]) {
+        NSDictionary *layout = event[@"layout"];
+        [self syncMenuBarWithLayout:layout];
+    } else if ([type isEqualToString:@"windows_changed"]) {
+        [self refreshWorkspaceMap];
+        [self syncMenuBarWithLayout:nil];
+    } else if ([type isEqualToString:@"focused_window_changed"]) {
+        [self refreshWorkspaceMap];
+    }
+}
+
+- (void)startWorkspaceActivationObserver {
+    [[NSWorkspace sharedWorkspace].notificationCenter
+        addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                    if (!app || app.processIdentifier <= 0) return;
+                    pid_t pid = app.processIdentifier;
+                    dispatch_async(self.workQueue, ^{
+                        // Only record apps not already managed by Rift (e.g. unmanaged
+                        // Wine fullscreen windows), so activating Chrome on another
+                        // workspace never overwrites Chrome's real workspace.
+                        if (self.activeWorkspaceName
+                            && ![self.managedPids containsObject:@(pid)]
+                            && !self.unmanagedPidToWorkspace[@(pid)]) {
+                            self.unmanagedPidToWorkspace[@(pid)] = self.activeWorkspaceName;
+                        }
+                    });
+                }];
+}
+
+- (void)runSubscribeLoop {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        while (YES) {
+            @autoreleasepool {
+                NSTask *task = [[NSTask alloc] init];
+                task.executableURL = [NSURL fileURLWithPath:self.riftCliPath];
+                task.arguments = @[@"subscribe", @"mach", @"*"];
+                NSPipe *outPipe = [NSPipe pipe];
+                NSPipe *errPipe = [NSPipe pipe];
+                task.standardOutput = outPipe;
+                task.standardError = errPipe;
+
+                NSError *launchErr = nil;
+                if (![task launchAndReturnError:&launchErr]) {
+                    logMsg(@"failed to start rift-cli subscribe: %@", launchErr);
+                    usleep(500000);
+                    continue;
+                }
+                gSubscribeChildPid = task.processIdentifier;
+                logMsg(@"subscribed to rift mach events (child pid=%d)", gSubscribeChildPid);
+
+                // Initial state sync right after connecting.
+                dispatch_async(self.workQueue, ^{
+                    [self refreshWorkspaceMap];
+                    [self syncMenuBarWithLayout:nil];
+                });
+
+                int fd = outPipe.fileHandleForReading.fileDescriptor;
+                FILE *stream = fdopen(dup(fd), "r");
+                if (stream) {
+                    char *line = NULL;
+                    size_t cap = 0;
+                    ssize_t len = 0;
+                    while ((len = getline(&line, &cap, stream)) > 0) {
+                        @autoreleasepool {
+                            NSData *lineData = [NSData dataWithBytes:line length:(NSUInteger)len];
+                            id obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+                            if ([obj isKindOfClass:[NSDictionary class]]) {
+                                dispatch_async(self.workQueue, ^{
+                                    [self handleRiftEvent:obj];
+                                });
+                            }
+                        }
+                    }
+                    free(line);
+                    fclose(stream);
+                }
+
+                [task waitUntilExit];
+                int status = task.terminationStatus;
+                gSubscribeChildPid = -1;
+                logMsg(@"rift-cli subscribe exited (status=%d)", status);
+
+                if (getppid() <= 1) {
+                    dispatch_async(self.workQueue, ^{
+                        shutdownCleanly(@"parent exited");
+                    });
+                    return;
+                }
+                usleep(500000);
+            }
+        }
+    });
+}
+
+@end
+
+static void acquireSingletonPidFile(void) {
+    snprintf(gPidPath, sizeof(gPidPath), "/tmp/rift-companion-%u.pid", (unsigned)getuid());
+
+    FILE *existing = fopen(gPidPath, "r");
+    if (existing) {
+        int oldPid = 0;
+        if (fscanf(existing, "%d", &oldPid) == 1 && oldPid > 1 && oldPid != getpid()) {
+            if (kill(oldPid, 0) == 0) {
+                kill(oldPid, SIGTERM);
+                for (int i = 0; i < 20; i++) {
+                    if (kill(oldPid, 0) != 0) break;
+                    usleep(25000);
+                }
+            }
+        }
+        fclose(existing);
+    }
+
+    gPidLockFd = open(gPidPath, O_RDWR | O_CREAT, 0600);
+    if (gPidLockFd >= 0) {
+        if (flock(gPidLockFd, LOCK_EX | LOCK_NB) == 0) {
+            ftruncate(gPidLockFd, 0);
+            dprintf(gPidLockFd, "%d\n", getpid());
+        }
+    }
+}
+
+static void setupSignalHandlers(dispatch_queue_t queue) {
+    static dispatch_source_t sources[3];
+    int sigs[3] = { SIGTERM, SIGINT, SIGHUP };
+    for (int i = 0; i < 3; i++) {
+        signal(sigs[i], SIG_IGN);
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sigs[i], 0, queue);
+        int sig = sigs[i];
+        dispatch_source_set_event_handler(src, ^{
+            shutdownCleanly([NSString stringWithFormat:@"signal %d", sig]);
+        });
+        dispatch_resume(src);
+        sources[i] = src;
+    }
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static void watchParentExit(pid_t ppid, dispatch_queue_t queue) {
+    if (ppid <= 1) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int kq = kqueue();
+        if (kq < 0) return;
+        struct kevent ev;
+        EV_SET(&ev, ppid, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(kq, &ev, 1, &ev, 1, NULL) > 0) {
+            dispatch_async(queue, ^{
+                shutdownCleanly([NSString stringWithFormat:@"parent Rift pid=%d exited", ppid]);
+            });
+        }
+        close(kq);
+    });
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        openLog();
+
+        if (argc >= 2 && strcmp(argv[1], "unminimize") == 0) {
+            NSInteger count = unminimizeAll();
+            logMsg(@"unminimize command restored %ld window(s)", (long)count);
+            return 0;
+        }
+
+        if (argc >= 3 && strcmp(argv[1], "daemon") == 0) {
+            // Detach inherited stdout/stderr pipes so Rift's startup command thread
+            // does not stay blocked reading pipes; all logs go to ~/Library/Logs.
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+
+            if (!loadSkyLight()) {
+                logMsg(@"SkyLight unavailable; menu bar auto-hide disabled");
+            }
+
+            acquireSingletonPidFile();
+
+            pid_t parentPid = getppid();
+            NSString *riftCliPath = [NSString stringWithUTF8String:argv[2]];
+            CompanionDaemon *daemon = [[CompanionDaemon alloc] initWithRiftCliPath:riftCliPath];
+
+            setupSignalHandlers(daemon.workQueue);
+            watchParentExit(parentPid, daemon.workQueue);
+
+            logMsg(@"daemon starting (parent=%d axTrusted=%s)",
+                   parentPid, AXIsProcessTrusted() ? "YES" : "NO");
+
+            // Ensure AppKit workspace notifications deliver on the main run loop.
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+            [daemon startWorkspaceActivationObserver];
+            [daemon runSubscribeLoop];
+
+            [[NSRunLoop mainRunLoop] run];
+            shutdownCleanly(@"run loop exited");
+        }
+
+        fprintf(stderr, "Usage:\n  rift-companion daemon <path-to-rift-cli>\n  rift-companion unminimize\n");
+        return 2;
+    }
+}

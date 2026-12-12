@@ -33,6 +33,33 @@ let
     };
   };
 
+  tinycast = pkgs.stdenv.mkDerivation rec {
+    pname = "tinycast";
+    version = "0.19.1";
+
+    src = pkgs.fetchurl {
+      url = "https://github.com/abue-ammar/tinycast/releases/download/v${version}/Tinycast-${version}.zip";
+      hash = "sha256-hH7q9iI/oFViRpWsKl9dPUzZALejUXnSf7mXYHgn4Lc=";
+    };
+
+    nativeBuildInputs = [ pkgs.unzip ];
+    dontUnpack = true;
+    dontBuild = true;
+    # Preserve the upstream Apple Developer ID signature and notarization ticket.
+    dontFixup = true;
+
+    installPhase = ''
+      mkdir -p "$out/Applications"
+      unzip -q "$src" -d "$out/Applications"
+    '';
+
+    meta = {
+      description = "Native open-source macOS app launcher and Spotlight replacement";
+      homepage = "https://github.com/abue-ammar/tinycast";
+      platforms = lib.platforms.darwin;
+    };
+  };
+
   riftConfig = ''
     # Managed by Home Manager (modules/darwin/rift.nix)
     # Port of the 10top Sway setup (modules/wayland/sway.nix + mouse.nix)
@@ -57,6 +84,7 @@ let
       "com.apple.systemuiserver",
       "com.apple.SecurityAgent",
       "com.apple.Spotlight",
+      "com.abueammar.tinycast",
     ]
     run_on_start = []
     hot_reload = true
@@ -132,6 +160,7 @@ let
     workspace_names = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
     workspace_rules = []
     app_rules = [
+      { app_id = "com.abueammar.tinycast", manage = false },
       { app_id = "com.apple.systempreferences", floating = true },
       { app_id = "com.apple.calculator", floating = true },
       { app_id = "com.apple.archiveutility", floating = true },
@@ -143,6 +172,7 @@ let
     [keys]
     # Core 10top Sway bindings (Mod = Alt / Option so Cmd shortcuts keep working)
     "Alt + Enter" = { exec = ["/usr/bin/open", "-na", "${pkgs.ghostty-bin}/Applications/Ghostty.app"] }
+    "Alt + D" = { exec = ["/usr/bin/open", "${tinycast}/Applications/Tinycast.app"] }
     "Alt + Shift + Q" = "close_window"
     "Alt + F" = "toggle_fullscreen_within_gaps"
     "Alt + Shift + F" = "toggle_fullscreen"
@@ -221,6 +251,7 @@ in
 lib.mkIf (hostname == "m5-max") {
   home.packages = [
     rift
+    tinycast
     pkgs.jankyborders
   ];
 
@@ -268,6 +299,23 @@ lib.mkIf (hostname == "m5-max") {
       ThrottleInterval = 5;
       StandardOutPath = "${logDir}/jankyborders.log";
       StandardErrorPath = "${logDir}/jankyborders.err.log";
+    };
+  };
+
+  launchd.agents.tinycast = {
+    enable = true;
+    config = {
+      Label = "com.jack.tinycast";
+      ProgramArguments = [
+        "${tinycast}/Applications/Tinycast.app/Contents/MacOS/Tinycast"
+      ];
+      LimitLoadToSessionType = "Aqua";
+      ProcessType = "Interactive";
+      RunAtLoad = true;
+      KeepAlive = { SuccessfulExit = false; };
+      ThrottleInterval = 5;
+      StandardOutPath = "${logDir}/tinycast.log";
+      StandardErrorPath = "${logDir}/tinycast.err.log";
     };
   };
 }

@@ -202,11 +202,14 @@ let
       { ax_subrole = "AXDialog", floating = true },
       { ax_subrole = "AXSystemDialog", floating = true },
       { ax_subrole = "AXSheet", floating = true },
-      # Borderless Wine/GPTK/CrossOver game windows report AXSubrole=AXUnknown,
-      # so Rift skips them by default (leaving them unmanaged behind workspaces).
-      # Opt large visible borderless Wine windows into workspace management while
-      # floating at their native borderless size so rift-companion hides the menu
-      # bar and workspace switching hides/restores them cleanly.
+      # Wine/GPTK/CrossOver game windows:
+      # - Standard boot windows (e.g. Frostbite's initial AXStandardWindow) float
+      #   so Rift doesn't resize/tile them mid-DX11 init.
+      # - Large borderless windows report AXSubrole=AXUnknown, which Rift skips by
+      #   default; manage=true + floating=true adopts them into a workspace at native
+      #   borderless size while rift-companion hides the menu bar.
+      { app_name = "wine", ax_role = "AXWindow", ax_subrole = "AXStandardWindow", floating = true, focus = true },
+      { app_name = "CrossOver", ax_role = "AXWindow", ax_subrole = "AXStandardWindow", floating = true, focus = true },
       { app_name = "wine", ax_role = "AXWindow", ax_subrole = "AXUnknown", size = { w = ">=600", h = ">=400" }, manage = true, floating = true, focus = true },
       { app_name = "CrossOver", ax_role = "AXWindow", ax_subrole = "AXUnknown", size = { w = ">=600", h = ">=400" }, manage = true, floating = true, focus = true },
     ]

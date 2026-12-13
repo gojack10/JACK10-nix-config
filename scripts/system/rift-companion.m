@@ -32,6 +32,8 @@ static SLSSetMenuBarAutohideEnabledFn gSLSSetMenuBarAutohideEnabled = NULL;
 
 static FILE *gLogFile = NULL;
 static BOOL gWeHidMenuBar = NO;
+static BOOL gWeHidBorders = NO;
+static NSString *gBordersPath = nil;
 static int gPidLockFd = -1;
 static char gPidPath[256] = {0};
 static pid_t gSubscribeChildPid = -1;
@@ -114,12 +116,34 @@ static void activateApp(NSRunningApplication *app) {
 #pragma clang diagnostic pop
 }
 
+static void setBordersHidden(BOOL hide) {
+    if (!gBordersPath || gBordersPath.length == 0) return;
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:gBordersPath];
+    task.arguments = hide
+        ? @[@"active_color=0x00000000", @"inactive_color=0x00000000"]
+        : @[@"active_color=0xff6f6f6f", @"inactive_color=0xff3a3a3a"];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *err = nil;
+    if ([task launchAndReturnError:&err]) {
+        [task waitUntilExit];
+    } else {
+        logMsg(@"failed to toggle borders (%s): %@", hide ? "hide" : "show", err);
+    }
+}
+
 static void shutdownCleanly(NSString *reason) {
     logMsg(@"shutting down (%@)", reason);
     if (gWeHidMenuBar) {
         logMsg(@"restoring menu bar on exit");
         setMenuBarHidden(NO);
         gWeHidMenuBar = NO;
+    }
+    if (gWeHidBorders) {
+        logMsg(@"restoring borders on exit");
+        setBordersHidden(NO);
+        gWeHidBorders = NO;
     }
     if (gSubscribeChildPid > 0) {
         kill(gSubscribeChildPid, SIGTERM);
@@ -153,6 +177,30 @@ static CGWindowID axWindowServerId(AXUIElementRef win) {
         return wid;
     }
     return 0;
+}
+
+static void snapFloatingWindowToOrigin(pid_t pid, CGWindowID targetWsid, double dispX, double dispY) {
+    if (pid <= 0) return;
+    AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+    if (!axApp) return;
+    CFTypeRef windowsRef = NULL;
+    if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &windowsRef) == kAXErrorSuccess
+        && windowsRef && CFGetTypeID(windowsRef) == CFArrayGetTypeID()) {
+        NSArray *axWindows = (__bridge NSArray *)windowsRef;
+        for (id winObj in axWindows) {
+            AXUIElementRef win = (__bridge AXUIElementRef)winObj;
+            if (targetWsid != 0 && axWindowServerId(win) != targetWsid) continue;
+            CGPoint pt = CGPointMake(dispX, dispY);
+            AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pt);
+            if (posVal) {
+                AXUIElementSetAttributeValue(win, kAXPositionAttribute, posVal);
+                CFRelease(posVal);
+            }
+            break;
+        }
+    }
+    if (windowsRef) CFRelease(windowsRef);
+    CFRelease(axApp);
 }
 
 // Collect all candidate PIDs that might own macOS windows (including Wine
@@ -316,16 +364,27 @@ static BOOL layoutDictHasFullscreen(NSDictionary *layout, NSString *riftCliPath)
             }
             if (!activeDisplay && displays.count > 0) activeDisplay = displays[0];
         }
+        NSDictionary *dispOrigin = activeDisplay[@"frame"][@"origin"];
         NSDictionary *dispSize = activeDisplay[@"frame"][@"size"];
+        double dispX = [dispOrigin[@"x"] doubleValue];
+        double dispY = [dispOrigin[@"y"] doubleValue];
         double dispW = [dispSize[@"width"] doubleValue];
         double dispH = [dispSize[@"height"] doubleValue];
         if (dispW > 0 && dispH > 0 && [windows isKindOfClass:[NSArray class]]) {
             for (NSDictionary *w in windows) {
                 if (![w[@"is_floating"] boolValue]) continue;
+                NSDictionary *org = w[@"frame"][@"origin"];
                 NSDictionary *sz = w[@"frame"][@"size"];
+                double wx = [org[@"x"] doubleValue];
+                double wy = [org[@"y"] doubleValue];
                 double ww = [sz[@"width"] doubleValue];
                 double wh = [sz[@"height"] doubleValue];
                 if (ww >= dispW - 2.0 && wh >= dispH - 2.0) {
+                    if (fabs(wx - dispX) > 1.0 || fabs(wy - dispY) > 1.0) {
+                        pid_t pid = [w[@"id"][@"pid"] intValue];
+                        CGWindowID wsid = (CGWindowID)[w[@"window_server_id"] unsignedIntValue];
+                        snapFloatingWindowToOrigin(pid, wsid, dispX, dispY);
+                    }
                     return YES;
                 }
             }
@@ -367,6 +426,11 @@ static BOOL layoutDictHasFullscreen(NSDictionary *layout, NSString *riftCliPath)
             gWeHidMenuBar = YES;
             logMsg(@"hid menu bar (workspace=%@ fullscreen=YES)", self.activeWorkspaceName ?: @"?");
         }
+        if (!gWeHidBorders) {
+            setBordersHidden(YES);
+            gWeHidBorders = YES;
+            logMsg(@"hid borders (workspace=%@ fullscreen=YES)", self.activeWorkspaceName ?: @"?");
+        }
     } else {
         if (gWeHidMenuBar && currentlyHidden) {
             setMenuBarHidden(NO);
@@ -374,6 +438,11 @@ static BOOL layoutDictHasFullscreen(NSDictionary *layout, NSString *riftCliPath)
             logMsg(@"restored menu bar (workspace=%@ fullscreen=NO)", self.activeWorkspaceName ?: @"?");
         } else if (!currentlyHidden) {
             gWeHidMenuBar = NO;
+        }
+        if (gWeHidBorders) {
+            setBordersHidden(NO);
+            gWeHidBorders = NO;
+            logMsg(@"restored borders (workspace=%@ fullscreen=NO)", self.activeWorkspaceName ?: @"?");
         }
     }
 }
@@ -694,6 +763,9 @@ int main(int argc, const char *argv[]) {
 
             pid_t parentPid = getppid();
             NSString *riftCliPath = [NSString stringWithUTF8String:argv[2]];
+            if (argc >= 4 && argv[3][0] != '\0') {
+                gBordersPath = [NSString stringWithUTF8String:argv[3]];
+            }
             CompanionDaemon *daemon = [[CompanionDaemon alloc] initWithRiftCliPath:riftCliPath];
 
             setupSignalHandlers(daemon.workQueue);

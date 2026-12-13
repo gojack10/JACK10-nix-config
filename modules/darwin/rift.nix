@@ -120,7 +120,7 @@ let
       "com.abueammar.tinycast",
     ]
     run_on_start = [
-      "${riftCompanion}/bin/rift-companion daemon ${rift}/bin/rift-cli",
+      "${riftCompanion}/bin/rift-companion daemon ${rift}/bin/rift-cli ${pkgs.jankyborders}/bin/borders",
     ]
     hot_reload = true
 
@@ -338,6 +338,7 @@ lib.mkIf (hostname == "m5-max") {
         "width=3.0"
         "style=round"
         "hidpi=on"
+        "blacklist=wine64-preloader,wine-preloader,wine64,CrossOver"
       ];
       LimitLoadToSessionType = "Aqua";
       ProcessType = "Interactive";

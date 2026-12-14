@@ -1,4 +1,4 @@
-// Read-only GPU-attributed AMC byte counters in a fresh perfpowermetricd.
+// Read-only AMC memory-controller counters in a fresh perfpowermetricd.
 // The helper never enters its normal service main and exits when its owner closes.
 #define RTLD_NOW 2
 #define NULL 0
@@ -38,18 +38,19 @@ int gpu_bridge_prepare(const char *output) {
         controllerFormat = (int (*)(CFDictionaryRef))dlsym(library, "IOReportChannelGetFormat");
         if (!channelsForGroup || !subscribe || !controllerSample || !controllerDelta || !controllerValue || !controllerName || !controllerUnit || !controllerFormat) return 1;
         NSDictionary *channels = (__bridge_transfer NSDictionary *)channelsForGroup((__bridge CFStringRef)@"AMC Stats", NULL, 0, 0, 0);
-        NSMutableDictionary *selected = [channels mutableCopy];
-        NSMutableArray *gpu = [NSMutableArray array];
+        if (!channels) return 1;
+        int foundGfx = 0;
         for (NSDictionary *channel in channels[@"IOReportChannels"]) {
             CFDictionaryRef item = (__bridge CFDictionaryRef)channel;
             NSString *name = (__bridge NSString *)controllerName(item);
             if ([name isEqualToString:@"PRIM GFX DCS RD"] || [name isEqualToString:@"PRIM GFX DCS WR"]) {
                 if (controllerFormat(item) != 1 || ![(__bridge NSString *)controllerUnit(item) isEqualToString:@"B"]) return 1;
-                [gpu addObject:channel];
+                foundGfx++;
             }
         }
-        if (gpu.count != 2) return 1;
-        selected[@"IOReportChannels"] = gpu;
+        if (foundGfx != 2) return 1;
+        // Subscribe to all AMC Stats channels (223 on M5 Max: AF/DCS per block, F1-F8 DRAM bins, DSID).
+        NSMutableDictionary *selected = [channels mutableCopy];
         CFErrorRef error = NULL;
         controllerSubscription = subscribe(NULL, (__bridge CFMutableDictionaryRef)selected, &controllerChannels, 0, &error);
         if (!controllerSubscription || !controllerChannels) {
@@ -75,17 +76,35 @@ static int dashboard_capture_controller(const char *output) {
         CFRelease(baseline);
         if (latest) CFRelease(latest);
         if (!diff) return 1;
-        NSMutableDictionary *bytes = [NSMutableDictionary dictionary];
+        NSMutableDictionary *amcBytes = [NSMutableDictionary dictionary];
+        NSMutableDictionary *amcCounters = [NSMutableDictionary dictionary];
+        NSNumber *readBytes = NULL, *writeBytes = NULL;
         for (NSDictionary *channel in ((__bridge NSDictionary *)diff)[@"IOReportChannels"]) {
             CFDictionaryRef item = (__bridge CFDictionaryRef)channel;
+            if (controllerFormat(item) != 1) continue;
             NSString *name = (__bridge NSString *)controllerName(item);
-            if (controllerFormat(item) == 1 && [(__bridge NSString *)controllerUnit(item) isEqualToString:@"B"])
-                bytes[name] = @(controllerValue(item, 0));
+            if (!name.length) continue;
+            NSString *unit = (__bridge NSString *)controllerUnit(item);
+            int64_t val = controllerValue(item, 0);
+            if ([unit isEqualToString:@"B"]) {
+                if ([name isEqualToString:@"PRIM GFX DCS RD"]) readBytes = @(val);
+                if ([name isEqualToString:@"PRIM GFX DCS WR"]) writeBytes = @(val);
+                if (val > 0 || [name isEqualToString:@"PRIM GFX DCS RD"] || [name isEqualToString:@"PRIM GFX DCS WR"])
+                    amcBytes[name] = @(val);
+            } else if (val > 0) {
+                amcCounters[name] = @(val);
+            }
         }
         CFRelease(diff);
-        NSNumber *readBytes = bytes[@"PRIM GFX DCS RD"], *writeBytes = bytes[@"PRIM GFX DCS WR"];
         if (!readBytes || !writeBytes || readBytes.longLongValue < 0 || writeBytes.longLongValue < 0 || seconds <= 0 || seconds > 10) return 1;
-        NSDictionary *result = @{@"read_bytes":readBytes, @"write_bytes":writeBytes, @"seconds":@(seconds), @"timestamp":@(NSDate.date.timeIntervalSince1970)};
+        NSDictionary *result = @{
+            @"read_bytes": readBytes,
+            @"write_bytes": writeBytes,
+            @"seconds": @(seconds),
+            @"timestamp": @(NSDate.date.timeIntervalSince1970),
+            @"amc_bytes": amcBytes,
+            @"amc_counters": amcCounters,
+        };
         NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
         NSString *path = [@(output) stringByAppendingPathComponent:@"controller.json"];
         return data && [data writeToFile:path atomically:YES] ? 0 : 1;

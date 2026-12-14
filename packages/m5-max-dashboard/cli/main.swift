@@ -2,7 +2,8 @@ import AppKit
 import Darwin
 
 var rawArgs = Array(CommandLine.arguments.dropFirst())
-var once = false, watchFlag = false, json = false, showHelp = false
+var once = false, watchFlag = false, json = false, showHelp = false, includePerCore = false
+var perCoreOutPath: String? = nil
 var selectedGPUUnit: GPUUnitKind = .mxu
 var index = 0
 while index < rawArgs.count {
@@ -11,6 +12,14 @@ while index < rawArgs.count {
     case "--once": once = true
     case "--watch": watchFlag = true
     case "--json": json = true
+    case "--per-core": includePerCore = true
+    case "--per-core-out":
+        guard index + 1 < rawArgs.count, !rawArgs[index + 1].isEmpty else {
+            FileHandle.standardError.write(Data("m5-max-dashboard: --per-core-out requires a file path\n".utf8))
+            exit(2)
+        }
+        perCoreOutPath = rawArgs[index + 1]
+        index += 1
     case "--help", "-h": showHelp = true
     case "--gpu-unit":
         guard index + 1 < rawArgs.count, let unit = GPUUnitKind(cliArgument: rawArgs[index + 1]) else {
@@ -27,6 +36,13 @@ while index < rawArgs.count {
                 exit(2)
             }
             selectedGPUUnit = unit
+        } else if arg.hasPrefix("--per-core-out=") {
+            let value = String(arg.dropFirst("--per-core-out=".count))
+            guard !value.isEmpty else {
+                FileHandle.standardError.write(Data("m5-max-dashboard: --per-core-out requires a file path\n".utf8))
+                exit(2)
+            }
+            perCoreOutPath = value
         } else {
             FileHandle.standardError.write(Data("m5-max-dashboard: use --help for usage\n".utf8))
             exit(2)
@@ -37,15 +53,17 @@ while index < rawArgs.count {
 if showHelp {
     let unitList = GPUUnitKind.allCases.map(\.cliName).joined(separator: ", ")
     print("""
-    m5-max-dashboard [--once | --watch] [--json] [--gpu-unit <unit>]
+    m5-max-dashboard [--once | --watch] [--json] [--per-core] [--per-core-out <path>] [--gpu-unit <unit>]
 
-    System pulse - CPU, GPU execution units, per-core meters, memory, thermals, fans, top CPU and top memory.
-    GPU unit and memory-bandwidth meters use the bridge at 127.0.0.1:8766.
+    System pulse - CPU (all 18 cores), GPU execution units & derived counters, memory/VM, thermals, fans, SSD/NVMe, power rails, AMC bandwidth, PMP0, top CPU and top memory.
+    GPU unit, derived counter and AMC memory-controller meters use the bridge at 127.0.0.1:8766.
     Interactive terminals watch by default. Pipes get one snapshot.
-      --once              Print one reading and exit
-      --watch             Refresh every second
-      --json              Emit JSON instead of the aligned dashboard (includes all 40 cores per unit)
-      --gpu-unit <unit>   Unit for the 40-core GPU grid: \(unitList) (default: mxu)
+      --once                  Print one reading and exit
+      --watch                 Refresh every second
+      --json                  Emit JSON (all 18 CPU cores + chip-wide GPU summaries; full 40-core GPU detail on disk)
+      --per-core              Include full 40-core GPU arrays inline in --json output
+      --per-core-out <path>   Write full 40-core GPU detail JSON to <path> and reference it in per_core_path
+      --gpu-unit <unit>       Unit for the 40-core GPU grid: \(unitList) (default: mxu)
 
     Watch keys: j/k or arrows scroll - h/l scroll sideways - g/G start/end - q quit
     """)
@@ -147,6 +165,18 @@ func clipped(_ row: Row, start: Int, width: Int) -> Row {
     }
 }
 
+func savePerCore(_ data: Data, to path: String) -> String? {
+    let url = URL(fileURLWithPath: path)
+    do {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        return url.path
+    } catch {
+        return nil
+    }
+}
+
 var signals: [DispatchSourceSignal] = []
 for value in [SIGINT, SIGTERM] {
     signal(value, SIG_IGN)
@@ -161,7 +191,7 @@ defer { restore() }
 let gpu = GPUReader()
 do {
     gpu.refresh()
-    // Prime the CPU tick, GPU counter and SSD deltas. No lifetime-average
+    // Prime the CPU tick, IOReport, VM and SSD deltas. No lifetime-average
     // percentage masquerading as now.
     _ = try Snapshot(full: true)
     Thread.sleep(forTimeInterval: 1)
@@ -184,7 +214,22 @@ do {
         if Date() >= nextSample {
             gpu.refresh()
             let readings = gpu.sample()
-            let snapshot = try Snapshot(full: true, shaderCores: readings.cores, bandwidth: readings.bandwidth)
+            var savedPath: String? = nil
+            var perCoreDerived: [String: Any]? = nil
+            if json && (perCoreOutPath != nil || includePerCore) {
+                if let perCoreData = gpu.fetchPerCore() {
+                    if let target = perCoreOutPath {
+                        savedPath = savePerCore(perCoreData, to: target)
+                    }
+                    if includePerCore,
+                       let obj = try? JSONSerialization.jsonObject(with: perCoreData) as? [String: Any] {
+                        perCoreDerived = obj["derived"] as? [String: Any]
+                    }
+                }
+            }
+            let snapshot = try Snapshot(full: true, shaderCores: readings.cores, bandwidth: readings.bandwidth,
+                                        includePerCore: includePerCore, perCorePathOverride: savedPath,
+                                        perCoreDerived: perCoreDerived)
             if json {
                 writeAll(try snapshot.json())
                 write("\n")

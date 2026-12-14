@@ -8,10 +8,11 @@ struct GPUBandwidthSample {
     let seconds: Double?
     let status: String
     let detail: String
+    let amc: [String: Any]?
 
     static func unavailable(_ detail: String, status: String = "Unavailable") -> GPUBandwidthSample {
         GPUBandwidthSample(read: nil, write: nil, sampledAt: nil, seconds: nil,
-                           status: status, detail: detail)
+                           status: status, detail: detail, amc: nil)
     }
 
     static func decode(_ root: [String: Any]) -> GPUBandwidthSample {
@@ -36,7 +37,8 @@ struct GPUBandwidthSample {
         }
         return GPUBandwidthSample(read: read, write: write,
                                    sampledAt: Date(timeIntervalSince1970: timestamp), seconds: seconds,
-                                   status: "Live", detail: source + " | decimal GB/s")
+                                   status: "Live", detail: source + " | decimal GB/s",
+                                   amc: data["amc"] as? [String: Any])
     }
 
     var fresh: GPUBandwidthSample {
@@ -51,11 +53,19 @@ struct GPUBandwidthSample {
     }
 
     var json: [String: Any] {
-        ["read_gb_s": read.map { $0 as Any } ?? NSNull(),
-         "write_gb_s": write.map { $0 as Any } ?? NSNull(),
-         "timestamp": sampledAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
-         "seconds": seconds.map { $0 as Any } ?? NSNull(),
-         "source": Self.source, "unit": "GB/s", "status": status]
+        var result: [String: Any] = [
+            "read_gb_s": read.map { $0 as Any } ?? NSNull(),
+            "write_gb_s": write.map { $0 as Any } ?? NSNull(),
+            "timestamp": sampledAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
+            "seconds": seconds.map { $0 as Any } ?? NSNull(),
+            "source": Self.source,
+            "unit": "GB/s",
+            "status": status,
+        ]
+        if let amc {
+            result["amc"] = amc
+        }
+        return result
     }
 }
 

@@ -116,9 +116,10 @@ def derive(profile, source='', allow_partial=False, metrics=None):
                     continue
                 count = length(series)
                 kind = dtype(series)
-                if count > 1000000 or kind != 0:
+                if count > 1000000 or kind not in (0, 1):
                     raise RuntimeError(f'unexpected derived series layout: {kind=} {count=}')
-                values = list(C.cast(data(series), C.POINTER(C.c_double))[:count])
+                c_type = C.c_double if kind == 0 else u64
+                values = [float(v) for v in C.cast(data(series), C.POINTER(c_type))[:count]]
                 finite = [v for v in values if math.isfinite(v)]
                 if sample_count and (count != sample_count or len(finite) != count):
                     raise ValueError('derived output has missing or nonfinite samples')

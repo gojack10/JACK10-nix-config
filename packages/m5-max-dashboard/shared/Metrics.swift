@@ -6,8 +6,10 @@ struct Snapshot {
     let bandwidth: GPUBandwidthSample
 
     init(full: Bool, shaderCores: GPUCoreSample = .unavailable("Bridge not running :8766"),
-         bandwidth: GPUBandwidthSample = .unavailable("Bridge not running :8766")) throws {
-        let capacity = 32768
+         bandwidth: GPUBandwidthSample = .unavailable("Bridge not running :8766"),
+         includePerCore: Bool = false, perCorePathOverride: String? = nil,
+         perCoreDerived: [String: Any]? = nil) throws {
+        let capacity = 524288
         var buffer = [CChar](repeating: 0, count: capacity)
         m5_sample(&buffer, Int32(capacity), full ? 1 : 0)
         let nativeData = Data(buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) })
@@ -22,7 +24,9 @@ struct Snapshot {
         self.bandwidth = bandwidth
         if full {
             var gpu = object["gpu"] as? [String: Any] ?? [:]
-            gpu["shader_cores"] = shaderCores.json
+            gpu["shader_cores"] = shaderCores.json(includePerCore: includePerCore,
+                                                   perCorePathOverride: perCorePathOverride,
+                                                   perCoreDerived: perCoreDerived)
             gpu["bandwidth"] = bandwidth.json
             object["gpu"] = gpu
         }
@@ -60,7 +64,9 @@ private func decimals(_ value: Any) -> Any {
     if let array = value as? [Any] { return array.map(decimals) }
     guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID(),
           CFNumberIsFloatType(number) else { return value }
-    return NSDecimalNumber(string: String(format: "%.3f", number.doubleValue))
+    let d = number.doubleValue
+    guard d.isFinite else { return NSNull() }
+    return NSDecimalNumber(string: String(format: "%.3f", d))
 }
 
 func fixed(_ value: Double?, places: Int = 1, width: Int = 0, suffix: String = "") -> String {

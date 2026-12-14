@@ -99,16 +99,21 @@ struct GPUUnitReading {
         return parts.joined(separator: " | ")
     }
 
-    var json: [String: Any] {
+    var summaryJson: [String: Any] {
         ["name": name,
-         "cores": cores.map { $0.map { $0 as Any } ?? NSNull() },
-         "peaks": peaks.map { $0.map { $0 as Any } ?? NSNull() },
          "mean": mean.map { $0 as Any } ?? NSNull(),
          "peak": peak.map { $0 as Any } ?? NSNull(),
          "min": minCore.map { $0 as Any } ?? NSNull(),
          "max": maxCore.map { $0 as Any } ?? NSNull(),
          "active_cores": activeCores,
          "readings": readings]
+    }
+
+    var json: [String: Any] {
+        var result = summaryJson
+        result["cores"] = cores.map { $0.map { $0 as Any } ?? NSNull() }
+        result["peaks"] = peaks.map { $0.map { $0 as Any } ?? NSNull() }
+        return result
     }
 }
 
@@ -210,12 +215,16 @@ struct CoreGroup {
 struct GPUCoreSample {
     let cores: [Double?]
     let units: [GPUUnitKind: GPUUnitReading]
+    let derived: [String: Any]
+    let derivedSchema: String?
+    let perCorePath: String?
     let sampledAt: Date?
     let windowMilliseconds: Int?
     let status: String
 
     static func unavailable(_ reason: String) -> GPUCoreSample {
-        GPUCoreSample(cores: Array(repeating: nil, count: 40), units: [:], sampledAt: nil,
+        GPUCoreSample(cores: Array(repeating: nil, count: 40), units: [:], derived: [:],
+                      derivedSchema: nil, perCorePath: nil, sampledAt: nil,
                       windowMilliseconds: nil, status: reason)
     }
 
@@ -270,31 +279,59 @@ struct GPUCoreSample {
                 units[kind] = GPUUnitReading(kind: kind, name: name, cores: unitCores, peaks: unitPeaks)
             }
         }
+        let derived = source["derived"] as? [String: Any] ?? [:]
+        let derivedSchema = source["derived_schema"] as? String
+        let perCorePath = source["per_core_path"] as? String
         let partial = units.isEmpty
             ? cores.contains(where: { $0 == nil })
             : GPUUnitKind.displayUnits.contains(where: { (units[$0]?.readings ?? 0) < 40 })
         let window = ((source["window_ms"] ?? root["window_ms"]) as? NSNumber)?.intValue
-        return GPUCoreSample(cores: cores, units: units, sampledAt: Date(timeIntervalSince1970: timestamp),
+        return GPUCoreSample(cores: cores, units: units, derived: derived,
+                             derivedSchema: derivedSchema, perCorePath: perCorePath,
+                             sampledAt: Date(timeIntervalSince1970: timestamp),
                              windowMilliseconds: window ?? 10,
                              status: partial ? "Partial reading" : "Live")
     }
 
-    var json: [String: Any] {
+    func json(includePerCore: Bool = false, perCorePathOverride: String? = nil,
+              perCoreDerived: [String: Any]? = nil) -> [String: Any] {
+        let validCores = cores.compactMap { $0 }
+        let shaderUnit = units[.shader]
         var result: [String: Any] = [
-            "cores": cores.map { $0.map { $0 as Any } ?? NSNull() },
             "timestamp": sampledAt.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
             "window_ms": windowMilliseconds.map { $0 as Any } ?? NSNull(),
             "status": status,
+            "mean": (shaderUnit?.mean ?? (validCores.isEmpty ? nil : validCores.reduce(0, +) / Double(validCores.count))).map { $0 as Any } ?? NSNull(),
+            "peak": (shaderUnit?.peak ?? validCores.max()).map { $0 as Any } ?? NSNull(),
+            "min": (shaderUnit?.minCore ?? validCores.min()).map { $0 as Any } ?? NSNull(),
+            "max": (shaderUnit?.maxCore ?? validCores.max()).map { $0 as Any } ?? NSNull(),
+            "active_cores": shaderUnit?.activeCores ?? validCores.filter { $0 >= 0.5 }.count,
+            "readings": shaderUnit?.readings ?? validCores.count,
+            "per_core_path": (perCorePathOverride ?? perCorePath).map { $0 as Any } ?? NSNull(),
         ]
+        if includePerCore {
+            result["cores"] = cores.map { $0.map { $0 as Any } ?? NSNull() }
+        }
         if !units.isEmpty {
             var encodedUnits: [String: Any] = [:]
             for kind in GPUUnitKind.allCases {
-                if let reading = units[kind] { encodedUnits[kind.rawValue] = reading.json }
+                if let reading = units[kind] {
+                    encodedUnits[kind.rawValue] = includePerCore ? reading.json : reading.summaryJson
+                }
             }
             result["units"] = encodedUnits
         }
+        if !derived.isEmpty {
+            result["derived"] = derived
+            if let derivedSchema { result["derived_schema"] = derivedSchema }
+        }
+        if includePerCore, let perCoreDerived {
+            result["derived_per_core"] = perCoreDerived
+        }
         return result
     }
+
+    var json: [String: Any] { json(includePerCore: false) }
 }
 
 // An optional loopback source. Never launch a debugger or wait on HTTP in the
@@ -334,6 +371,20 @@ final class GPUReader {
             self.pending = false
             self.lock.unlock()
         }.resume()
+    }
+
+    func fetchPerCore() -> Data? {
+        let semaphore = DispatchSemaphore(value: 0)
+        var fetched: Data?
+        let url = URL(string: "http://127.0.0.1:8766/api/per-core")!
+        session.dataTask(with: url) { data, response, error in
+            if error == nil, (response as? HTTPURLResponse)?.statusCode == 200 {
+                fetched = data
+            }
+            semaphore.signal()
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 1.0)
+        return fetched
     }
 
     func sample() -> GPUReadings {

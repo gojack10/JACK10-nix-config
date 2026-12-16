@@ -33,6 +33,8 @@ static SLSSetMenuBarAutohideEnabledFn gSLSSetMenuBarAutohideEnabled = NULL;
 static FILE *gLogFile = NULL;
 static BOOL gWeHidMenuBar = NO;
 static BOOL gWeHidBorders = NO;
+static BOOL gCompositingGuardShown = NO;
+static NSPanel *gCompositingGuardPanel = nil;
 static NSString *gBordersPath = nil;
 static int gPidLockFd = -1;
 static char gPidPath[256] = {0};
@@ -131,6 +133,62 @@ static void setBordersHidden(BOOL hide) {
     } else {
         logMsg(@"failed to toggle borders (%s): %@", hide ? "hide" : "show", err);
     }
+}
+
+// Non-activating, click-through 2x2 corner panel placed above fullscreen
+// floating windows (e.g. borderless Wine/MoltenVK games). Keeping one live
+// composited layer above the window prevents macOS WindowServer from promoting
+// the game's CAMetalLayer to Direct-to-Display scanout, which freezes video on
+// external high-refresh displays while the game keeps running underneath.
+@interface CompositingGuardPanel : NSPanel
+@end
+@implementation CompositingGuardPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+static void setCompositingGuardVisible(BOOL show, double dispX, double dispY) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (show) {
+            double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+            NSRect rect = NSMakeRect(dispX, primaryH - dispY - 2.0, 2.0, 2.0);
+            if (!gCompositingGuardPanel) {
+                CompositingGuardPanel *panel = [[CompositingGuardPanel alloc]
+                    initWithContentRect:rect
+                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                backing:NSBackingStoreBuffered
+                                  defer:NO];
+                panel.opaque = NO;
+                panel.hasShadow = NO;
+                panel.ignoresMouseEvents = YES;
+                panel.alphaValue = 1.0;
+                panel.backgroundColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.02];
+                panel.level = NSScreenSaverWindowLevel;
+                panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                            NSWindowCollectionBehaviorStationary |
+                                            NSWindowCollectionBehaviorIgnoresCycle |
+                                            NSWindowCollectionBehaviorFullScreenAuxiliary);
+                panel.sharingType = NSWindowSharingNone;
+                panel.releasedWhenClosed = NO;
+                gCompositingGuardPanel = panel;
+            } else {
+                [gCompositingGuardPanel setFrame:rect display:NO];
+            }
+            [gCompositingGuardPanel orderFrontRegardless];
+            if (!gCompositingGuardShown) {
+                gCompositingGuardShown = YES;
+                logMsg(@"enabled compositing guard at (%.0f, %.0f) to prevent Direct-to-Display freeze", dispX, dispY);
+            }
+        } else {
+            if (gCompositingGuardPanel) {
+                [gCompositingGuardPanel orderOut:nil];
+            }
+            if (gCompositingGuardShown) {
+                gCompositingGuardShown = NO;
+                logMsg(@"disabled compositing guard");
+            }
+        }
+    });
 }
 
 static void shutdownCleanly(NSString *reason) {
@@ -345,9 +403,12 @@ static BOOL containerTreeHasFullscreen(NSDictionary *node) {
 
 typedef struct {
     BOOL isFullscreen;
+    BOOL isFloatingFullscreen;
     BOOL needsSnap;
     pid_t snapPid;
     CGWindowID snapWsid;
+    double dispX;
+    double dispY;
     double snapX;
     double snapY;
 } FullscreenEval;
@@ -405,7 +466,7 @@ static BOOL windowMatchesIdList(NSDictionary *win, NSArray *idList) {
 }
 
 static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *riftCliPath) {
-    FullscreenEval eval = { NO, NO, 0, 0, 0.0, 0.0 };
+    FullscreenEval eval = { NO, NO, NO, 0, 0, 0.0, 0.0, 0.0, 0.0 };
     if (![layout isKindOfClass:[NSDictionary class]]) return eval;
     if (containerTreeHasFullscreen(layout[@"container_tree"])) {
         eval.isFullscreen = YES;
@@ -442,6 +503,9 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
 
                 if (fullW > 0 && fullH > 0 && ww >= fullW - 4.0 && wh >= minH - 4.0) {
                     eval.isFullscreen = YES;
+                    eval.isFloatingFullscreen = YES;
+                    eval.dispX = fullX;
+                    eval.dispY = fullY;
                     // Snap to true full display origin (e.g. y=0, not menu-bar-cropped y=31)
                     // once the menu bar is hidden so borderless games sit pixel-flush.
                     if (fabs(wx - fullX) > 1.0 || fabs(wy - fullY) > 1.0) {
@@ -524,6 +588,7 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
     }
     FullscreenEval eval = evaluateLayoutFullscreen(layout, self.riftCliPath);
     [self applyMenuBarDesiredHidden:eval.isFullscreen];
+    setCompositingGuardVisible(eval.isFloatingFullscreen, eval.dispX, eval.dispY);
     if (eval.isFullscreen && eval.needsSnap && eval.snapPid > 0) {
         snapFloatingWindowToOrigin(eval.snapPid, eval.snapWsid, eval.snapX, eval.snapY);
         logMsg(@"snapped fullscreen floating pid=%d wsid=%u to (%.0f, %.0f)",

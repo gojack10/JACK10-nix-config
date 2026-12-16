@@ -343,54 +343,120 @@ static BOOL containerTreeHasFullscreen(NSDictionary *node) {
     return NO;
 }
 
-static BOOL layoutDictHasFullscreen(NSDictionary *layout, NSString *riftCliPath) {
-    if (![layout isKindOfClass:[NSDictionary class]]) return NO;
+typedef struct {
+    BOOL isFullscreen;
+    BOOL needsSnap;
+    pid_t snapPid;
+    CGWindowID snapWsid;
+    double snapX;
+    double snapY;
+} FullscreenEval;
+
+static CGRect fullDisplayBoundsForRiftDisplay(NSDictionary *d) {
+    NSNumber *sidNum = d[@"screen_id"];
+    if ([sidNum isKindOfClass:[NSNumber class]] && sidNum.unsignedIntValue != 0) {
+        CGRect b = CGDisplayBounds((CGDirectDisplayID)sidNum.unsignedIntValue);
+        if (b.size.width > 0 && b.size.height > 0) {
+            return b;
+        }
+    }
+    NSDictionary *org = d[@"frame"][@"origin"];
+    NSDictionary *sz = d[@"frame"][@"size"];
+    return CGRectMake([org[@"x"] doubleValue], [org[@"y"] doubleValue],
+                      [sz[@"width"] doubleValue], [sz[@"height"] doubleValue]);
+}
+
+static NSDictionary *pickDisplayForWindow(NSArray *displays, double cx, double cy) {
+    if (![displays isKindOfClass:[NSArray class]] || displays.count == 0) return nil;
+    for (NSDictionary *d in displays) {
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        CGRect b = fullDisplayBoundsForRiftDisplay(d);
+        if (CGRectContainsPoint(b, CGPointMake(cx, cy))) {
+            return d;
+        }
+    }
+    for (NSDictionary *d in displays) {
+        if ([d isKindOfClass:[NSDictionary class]] && [d[@"is_active_context"] boolValue]) {
+            return d;
+        }
+    }
+    for (NSDictionary *d in displays) {
+        if ([d isKindOfClass:[NSDictionary class]] && [d[@"is_active_space"] boolValue]) {
+            return d;
+        }
+    }
+    return displays[0];
+}
+
+static BOOL windowMatchesIdList(NSDictionary *win, NSArray *idList) {
+    NSDictionary *wid = win[@"id"];
+    if (![wid isKindOfClass:[NSDictionary class]]) return NO;
+    NSNumber *pid = wid[@"pid"];
+    NSNumber *idx = wid[@"idx"];
+    if (![pid isKindOfClass:[NSNumber class]] || ![idx isKindOfClass:[NSNumber class]]) return NO;
+    for (id item in idList) {
+        if ([item isKindOfClass:[NSDictionary class]]) {
+            if ([item[@"pid"] isEqual:pid] && [item[@"idx"] isEqual:idx]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *riftCliPath) {
+    FullscreenEval eval = { NO, NO, 0, 0, 0.0, 0.0 };
+    if (![layout isKindOfClass:[NSDictionary class]]) return eval;
     if (containerTreeHasFullscreen(layout[@"container_tree"])) {
-        return YES;
+        eval.isFullscreen = YES;
+        return eval;
     }
     NSArray *floating = layout[@"floating_windows"];
     if ([floating isKindOfClass:[NSArray class]] && floating.count > 0) {
         // Rift's layout snapshot lists floating window IDs without fullscreen flags;
-        // check whether any floating window fills the active display frame.
+        // check whether any floating window in THIS workspace fills its display.
         NSArray *displays = runRiftQueryJSON(riftCliPath, @[@"query", @"displays"]);
         NSArray *windows = runRiftQueryJSON(riftCliPath, @[@"query", @"windows"]);
-        NSDictionary *activeDisplay = nil;
-        if ([displays isKindOfClass:[NSArray class]]) {
-            for (NSDictionary *d in displays) {
-                if ([d[@"is_active_context"] boolValue] || [d[@"is_active_space"] boolValue]) {
-                    activeDisplay = d;
-                    break;
-                }
-            }
-            if (!activeDisplay && displays.count > 0) activeDisplay = displays[0];
-        }
-        NSDictionary *dispOrigin = activeDisplay[@"frame"][@"origin"];
-        NSDictionary *dispSize = activeDisplay[@"frame"][@"size"];
-        double dispX = [dispOrigin[@"x"] doubleValue];
-        double dispY = [dispOrigin[@"y"] doubleValue];
-        double dispW = [dispSize[@"width"] doubleValue];
-        double dispH = [dispSize[@"height"] doubleValue];
-        if (dispW > 0 && dispH > 0 && [windows isKindOfClass:[NSArray class]]) {
+        if ([displays isKindOfClass:[NSArray class]] && [windows isKindOfClass:[NSArray class]]) {
             for (NSDictionary *w in windows) {
+                if (![w isKindOfClass:[NSDictionary class]]) continue;
                 if (![w[@"is_floating"] boolValue]) continue;
+                if (!windowMatchesIdList(w, floating)) continue;
+
                 NSDictionary *org = w[@"frame"][@"origin"];
                 NSDictionary *sz = w[@"frame"][@"size"];
                 double wx = [org[@"x"] doubleValue];
                 double wy = [org[@"y"] doubleValue];
                 double ww = [sz[@"width"] doubleValue];
                 double wh = [sz[@"height"] doubleValue];
-                if (ww >= dispW - 2.0 && wh >= dispH - 2.0) {
-                    if (fabs(wx - dispX) > 1.0 || fabs(wy - dispY) > 1.0) {
-                        pid_t pid = [w[@"id"][@"pid"] intValue];
-                        CGWindowID wsid = (CGWindowID)[w[@"window_server_id"] unsignedIntValue];
-                        snapFloatingWindowToOrigin(pid, wsid, dispX, dispY);
+
+                NSDictionary *disp = pickDisplayForWindow(displays, wx + ww * 0.5, wy + wh * 0.5);
+                if (!disp) continue;
+                CGRect fullBounds = fullDisplayBoundsForRiftDisplay(disp);
+                double fullX = fullBounds.origin.x;
+                double fullY = fullBounds.origin.y;
+                double fullW = fullBounds.size.width;
+                double fullH = fullBounds.size.height;
+                double usableH = [disp[@"frame"][@"size"][@"height"] doubleValue];
+                double minH = (usableH > 0.0 && usableH < fullH) ? usableH : fullH;
+
+                if (fullW > 0 && fullH > 0 && ww >= fullW - 4.0 && wh >= minH - 4.0) {
+                    eval.isFullscreen = YES;
+                    // Snap to true full display origin (e.g. y=0, not menu-bar-cropped y=31)
+                    // once the menu bar is hidden so borderless games sit pixel-flush.
+                    if (fabs(wx - fullX) > 1.0 || fabs(wy - fullY) > 1.0) {
+                        eval.needsSnap = YES;
+                        eval.snapPid = [w[@"id"][@"pid"] intValue];
+                        eval.snapWsid = (CGWindowID)[w[@"window_server_id"] unsignedIntValue];
+                        eval.snapX = fullX;
+                        eval.snapY = fullY;
                     }
-                    return YES;
+                    return eval;
                 }
             }
         }
     }
-    return NO;
+    return eval;
 }
 
 @interface CompanionDaemon : NSObject
@@ -456,8 +522,25 @@ static BOOL layoutDictHasFullscreen(NSDictionary *layout, NSString *riftCliPath)
     if (layout[@"is_active_workspace"] && ![layout[@"is_active_workspace"] boolValue]) {
         return;
     }
-    BOOL hasFullscreen = layoutDictHasFullscreen(layout, self.riftCliPath);
-    [self applyMenuBarDesiredHidden:hasFullscreen];
+    FullscreenEval eval = evaluateLayoutFullscreen(layout, self.riftCliPath);
+    [self applyMenuBarDesiredHidden:eval.isFullscreen];
+    if (eval.isFullscreen && eval.needsSnap && eval.snapPid > 0) {
+        snapFloatingWindowToOrigin(eval.snapPid, eval.snapWsid, eval.snapX, eval.snapY);
+        logMsg(@"snapped fullscreen floating pid=%d wsid=%u to (%.0f, %.0f)",
+               eval.snapPid, eval.snapWsid, eval.snapX, eval.snapY);
+        // Re-snap briefly after menu-bar auto-hide finishes animating in case
+        // WindowServer clamped the initial AXPosition below the menu bar.
+        NSString *targetWs = [self.activeWorkspaceName copy];
+        pid_t snapPid = eval.snapPid;
+        CGWindowID snapWsid = eval.snapWsid;
+        double snapX = eval.snapX;
+        double snapY = eval.snapY;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), self.workQueue, ^{
+            if (gWeHidMenuBar && (!targetWs || [self.activeWorkspaceName isEqualToString:targetWs])) {
+                snapFloatingWindowToOrigin(snapPid, snapWsid, snapX, snapY);
+            }
+        });
+    }
 }
 
 - (void)pruneDeadPids {

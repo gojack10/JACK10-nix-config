@@ -523,6 +523,92 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
     return eval;
 }
 
+static BOOL runRiftCommand(NSString *riftCliPath, NSArray<NSString *> *args) {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:riftCliPath];
+    task.arguments = args;
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        logMsg(@"failed to run %@ %@: %@", riftCliPath, args, err);
+        return NO;
+    }
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+
+static BOOL isGameWindowDict(NSDictionary *win) {
+    if (![win isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *sz = win[@"frame"][@"size"];
+    double ww = [sz[@"width"] doubleValue];
+    double wh = [sz[@"height"] doubleValue];
+    if (ww < 400.0 || wh < 300.0) return NO;
+
+    NSString *appName = [win[@"app_name"] isKindOfClass:[NSString class]]
+        ? [win[@"app_name"] lowercaseString] : @"";
+    NSString *bundleId = [win[@"bundle_id"] isKindOfClass:[NSString class]]
+        ? [win[@"bundle_id"] lowercaseString] : @"";
+    if ([appName containsString:@"wine"] || [appName containsString:@"crossover"]
+        || [bundleId containsString:@"wine"] || [bundleId containsString:@"crossover"]
+        || [appName containsString:@"gzdoom"] || [bundleId containsString:@"gzdoom"]
+        || [appName containsString:@"zomboid"] || [bundleId containsString:@"zomboid"]
+        || [appName isEqualToString:@"csgo_osx64"] || [appName isEqualToString:@"cs2"]) {
+        return YES;
+    }
+    pid_t pid = [win[@"id"][@"pid"] intValue];
+    if (pid > 0) {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app && isWineApp(app)) return YES;
+    }
+    return NO;
+}
+
+// Pick the next n+1 available empty workspace on `displayUuid` (first empty
+// workspace after the highest-indexed occupied workspace, falling back to the
+// first empty workspace if the last workspace is occupied).
+static NSInteger pickNextAvailableWorkspaceIndex(NSArray *workspaces, NSString *displayUuid, NSDictionary **outTargetWs) {
+    NSInteger maxOccupied = -1;
+    NSMutableArray<NSDictionary *> *displayWorkspaces = [NSMutableArray array];
+    for (NSDictionary *ws in workspaces) {
+        if (![ws isKindOfClass:[NSDictionary class]]) continue;
+        if (displayUuid.length > 0 && [ws[@"display_uuid"] isKindOfClass:[NSString class]]
+            && ![ws[@"display_uuid"] isEqualToString:displayUuid]) {
+            continue;
+        }
+        [displayWorkspaces addObject:ws];
+        NSInteger idx = [ws[@"index"] integerValue];
+        NSInteger count = [ws[@"window_count"] integerValue];
+        if (count > 0 && idx > maxOccupied) {
+            maxOccupied = idx;
+        }
+    }
+    [displayWorkspaces sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSInteger ia = [a[@"index"] integerValue];
+        NSInteger ib = [b[@"index"] integerValue];
+        if (ia < ib) return NSOrderedAscending;
+        if (ia > ib) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (NSDictionary *ws in displayWorkspaces) {
+        NSInteger idx = [ws[@"index"] integerValue];
+        NSInteger count = [ws[@"window_count"] integerValue];
+        if (count == 0 && idx > maxOccupied) {
+            if (outTargetWs) *outTargetWs = ws;
+            return idx;
+        }
+    }
+    for (NSDictionary *ws in displayWorkspaces) {
+        NSInteger idx = [ws[@"index"] integerValue];
+        NSInteger count = [ws[@"window_count"] integerValue];
+        if (count == 0) {
+            if (outTargetWs) *outTargetWs = ws;
+            return idx;
+        }
+    }
+    return -1;
+}
+
 @interface CompanionDaemon : NSObject
 @property (nonatomic, copy) NSString *riftCliPath;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
@@ -531,6 +617,10 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
 // Fallback for apps whose windows were never managed by Rift (e.g. Wine fullscreen).
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *unmanagedPidToWorkspace;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *managedPids;
+// Game auto-routing state (route each new game window once to next n+1 empty workspace).
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *routedGameWsids;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *gamePidToWorkspaceIdx;
+@property (nonatomic, assign) BOOL hasSeededGameWindows;
 @property (nonatomic, copy) NSString *activeWorkspaceName;
 @end
 
@@ -544,6 +634,9 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
         _wsidRecords = [NSMutableDictionary dictionary];
         _unmanagedPidToWorkspace = [NSMutableDictionary dictionary];
         _managedPids = [NSMutableSet set];
+        _routedGameWsids = [NSMutableDictionary dictionary];
+        _gamePidToWorkspaceIdx = [NSMutableDictionary dictionary];
+        _hasSeededGameWindows = NO;
     }
     return self;
 }
@@ -629,6 +722,17 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
         }
     }
     [self.managedPids minusSet:deadManaged];
+    for (NSNumber *wsid in self.routedGameWsids.allKeys) {
+        NSNumber *pidNum = self.routedGameWsids[wsid];
+        if (!pidNum || (kill(pidNum.intValue, 0) != 0 && errno == ESRCH)) {
+            [self.routedGameWsids removeObjectForKey:wsid];
+        }
+    }
+    for (NSNumber *pidNum in self.gamePidToWorkspaceIdx.allKeys) {
+        if (kill(pidNum.intValue, 0) != 0 && errno == ESRCH) {
+            [self.gamePidToWorkspaceIdx removeObjectForKey:pidNum];
+        }
+    }
 }
 
 - (void)refreshWorkspaceMap {
@@ -636,6 +740,8 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
     if (![workspaces isKindOfClass:[NSArray class]]) return;
 
     [self pruneDeadPids];
+
+    NSMutableArray<NSDictionary *> *newGameEntries = [NSMutableArray array];
 
     for (NSDictionary *ws in workspaces) {
         NSString *wsName = ws[@"name"];
@@ -653,8 +759,94 @@ static FullscreenEval evaluateLayoutFullscreen(NSDictionary *layout, NSString *r
                     [self.unmanagedPidToWorkspace removeObjectForKey:pidNum];
                     if ([wsidNum isKindOfClass:[NSNumber class]] && wsidNum.unsignedIntValue > 0) {
                         self.wsidRecords[wsidNum] = @{ @"pid": pidNum, @"ws": wsName };
+                        if (isGameWindowDict(win) && !self.routedGameWsids[wsidNum]) {
+                            self.routedGameWsids[wsidNum] = pidNum;
+                            if (!self.hasSeededGameWindows) {
+                                // Daemon just started; record existing games without moving them.
+                                if (!self.gamePidToWorkspaceIdx[pidNum] && [ws[@"index"] isKindOfClass:[NSNumber class]]) {
+                                    self.gamePidToWorkspaceIdx[pidNum] = ws[@"index"];
+                                }
+                            } else {
+                                [newGameEntries addObject:@{ @"ws": ws, @"win": win }];
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+    self.hasSeededGameWindows = YES;
+
+    for (NSDictionary *entry in newGameEntries) {
+        NSDictionary *ws = entry[@"ws"];
+        NSDictionary *win = entry[@"win"];
+        NSNumber *pidNum = win[@"id"][@"pid"];
+        NSNumber *wsidNum = win[@"window_server_id"];
+        NSInteger curIdx = [ws[@"index"] integerValue];
+        NSString *curName = ws[@"name"] ?: @"?";
+        NSString *dispUuid = [ws[@"display_uuid"] isKindOfClass:[NSString class]] ? ws[@"display_uuid"] : @"";
+
+        NSNumber *existingPidWs = self.gamePidToWorkspaceIdx[pidNum];
+        NSInteger targetIdx = -1;
+        NSDictionary *targetWs = nil;
+
+        if (existingPidWs != nil) {
+            // Secondary/transition window for a game process already assigned a workspace
+            // (e.g. BF2 boot window -> borderless window): keep it on the same workspace.
+            targetIdx = existingPidWs.integerValue;
+            for (NSDictionary *cand in workspaces) {
+                if ([cand isKindOfClass:[NSDictionary class]]
+                    && [cand[@"index"] integerValue] == targetIdx
+                    && (dispUuid.length == 0 || [cand[@"display_uuid"] isEqualToString:dispUuid])) {
+                    targetWs = cand;
+                    break;
+                }
+            }
+        } else {
+            // Check whether other non-game windows share this workspace.
+            NSInteger otherCount = 0;
+            NSArray *curWins = ws[@"windows"];
+            if ([curWins isKindOfClass:[NSArray class]]) {
+                for (NSDictionary *w in curWins) {
+                    NSNumber *otherPid = w[@"id"][@"pid"];
+                    if (![otherPid isEqual:pidNum]) {
+                        otherCount++;
+                    }
+                }
+            }
+            if (otherCount == 0) {
+                // Already launched onto an empty workspace; keep it here.
+                self.gamePidToWorkspaceIdx[pidNum] = @(curIdx);
+                continue;
+            }
+            targetIdx = pickNextAvailableWorkspaceIndex(workspaces, dispUuid, &targetWs);
+            if (targetIdx >= 0) {
+                self.gamePidToWorkspaceIdx[pidNum] = @(targetIdx);
+            } else {
+                self.gamePidToWorkspaceIdx[pidNum] = @(curIdx);
+                logMsg(@"no empty workspace available for game pid=%d wsid=%u (%@); keeping on workspace %@",
+                       pidNum.intValue, wsidNum.unsignedIntValue, win[@"app_name"] ?: @"?", curName);
+                continue;
+            }
+        }
+
+        if (targetIdx >= 0 && targetIdx != curIdx) {
+            NSString *targetName = targetWs[@"name"] ?: [NSString stringWithFormat:@"%ld", (long)(targetIdx + 1)];
+            BOOL ok = runRiftCommand(self.riftCliPath, @[
+                @"execute", @"workspace", @"move-window", @"--follow",
+                [NSString stringWithFormat:@"%ld", (long)targetIdx],
+                [NSString stringWithFormat:@"%u", wsidNum.unsignedIntValue],
+            ]);
+            if (ok) {
+                self.activeWorkspaceName = targetName;
+                self.wsidRecords[wsidNum] = @{ @"pid": pidNum, @"ws": targetName };
+                logMsg(@"routed game pid=%d wsid=%u (%@) from workspace %@ -> %@ (idx=%ld)",
+                       pidNum.intValue, wsidNum.unsignedIntValue, win[@"app_name"] ?: @"?",
+                       curName, targetName, (long)targetIdx);
+            } else {
+                logMsg(@"failed to route game pid=%d wsid=%u (%@) to workspace %@ (idx=%ld)",
+                       pidNum.intValue, wsidNum.unsignedIntValue, win[@"app_name"] ?: @"?",
+                       targetName, (long)targetIdx);
             }
         }
     }

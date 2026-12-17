@@ -1,15 +1,15 @@
 { pkgs, lib, ... }:
 
-# macOS fan control. Builds the smc userspace client (scripts/system/smc.c) as
-# a Nix derivation and installs the `fan` wrapper to ~/.local/bin/fan.
+# macOS fan control. Builds the smc userspace client (scripts/system/smc.c)
+# and the longevity auto-curve daemon (scripts/system/fan-daemon.c) as Nix
+# derivations, and installs the `fan` wrapper to ~/.local/bin/fan.
 #
-# Mirrors the Linux ThinkPad fan-toggle pattern in modules/shell/tmux.nix, but
-# uses AppleSMC IOKit instead of /proc/acpi/ibm/fan. See scripts/system/smc.c
-# for the full key reference; the short version:
+# Run `fan install` once to install the root LaunchDaemon (`com.jack.fan-auto`)
+# so the longevity curve stays active across reboots and sleep/wake.
+#
+# See scripts/system/smc.c and scripts/system/fan-daemon.c for details:
 #   F0md/F1md = mode (0=auto, 1=manual)
-#   F0Tg/F1Tg = target RPM (writes above F0Mx still saturate PWM at 100%)
-#
-# Writes require root; the wrapper invokes `sudo smc write ...` directly.
+#   F0Tg/F1Tg = target RPM
 
 let
   smc = pkgs.stdenv.mkDerivation {
@@ -39,9 +39,42 @@ let
       platforms = lib.platforms.darwin;
     };
   };
+
+  fan-daemon = pkgs.stdenv.mkDerivation {
+    pname = "fan-daemon";
+    version = "0.1.0";
+
+    src = builtins.path {
+      path = ../../scripts/system/fan-daemon.c;
+      name = "fan-daemon.c";
+    };
+    dontUnpack = true;
+
+    buildPhase = ''
+      runHook preBuild
+      $CC -O2 -Wall -Wextra -Werror -framework IOKit -framework CoreFoundation "$src" -o fan-daemon
+      runHook postBuild
+    '';
+
+    checkPhase = ''
+      ./fan-daemon --self-test
+    '';
+    doCheck = true;
+
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 fan-daemon $out/bin/fan-daemon
+      runHook postInstall
+    '';
+
+    meta = {
+      description = "Longevity-focused Apple Silicon fan controller daemon";
+      platforms = lib.platforms.darwin;
+    };
+  };
 in
 {
-  home.packages = [ smc ];
+  home.packages = [ smc fan-daemon ];
 
   home.file.".local/bin/fan" = {
     source = ../../scripts/system/fan-mac;

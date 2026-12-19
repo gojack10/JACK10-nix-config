@@ -643,10 +643,11 @@ function M.plan(baseline, intent, current)
   end
   local creates = vim.deepcopy(intent.new)
   table.sort(creates)
+  local home = (vim.env.HOME and vim.env.HOME ~= "") and vim.env.HOME or "~"
   for _, name in ipairs(creates) do
     plan.creates[#plan.creates + 1] = {
       kind = "create", name = name,
-      argv = M.argv({ "new-session", "-d", "-s", name }),
+      argv = M.argv({ "new-session", "-d", "-c", home, "-s", name }),
     }
   end
   vim.list_extend(plan.operations, plan.renames)

@@ -244,11 +244,16 @@ in {
       bind -r K resize-pane -U 5
       bind -r L resize-pane -R 5
 
-      # Splits
-      bind | split-window -h -c "#{pane_current_path}"
-      bind \\ split-window -h -c "#{pane_current_path}"
-      bind - split-window -v -c "#{pane_current_path}"
-      bind c new-window -c "#{pane_current_path}"
+      # Splits and new windows always start in ~
+      bind | split-window -h -c "~"
+      bind \\ split-window -h -c "~"
+      bind - split-window -v -c "~"
+      bind '"' split-window -v -c "~"
+      bind % split-window -h -c "~"
+      bind c new-window -c "~"
+      ${lib.optionalString (!isNixOS) ''
+      bind * new-pane -c "~"
+      ''}
       # Rejoin a pane broken out with prefix+! into the previous window.
       bind @ join-pane -h -t ':!'
       # Smart layout: center uneven panes first, then rotate/cycle without main-* presets.
@@ -268,7 +273,7 @@ in {
       # exits.
       bind x if-shell -F '#{&&:#{==:#{window_panes},1},#{&&:#{==:#{session_windows},1},#{>:#{server_sessions},1}}}' {
         kill-pane
-        display-popup -e TMUX_OIL_ON_QUIT=detach -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E '$HOME/.local/bin/tmux-oil'
+        display-popup -d "~" -e TMUX_OIL_ON_QUIT=detach -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E '$HOME/.local/bin/tmux-oil'
       } {
         kill-pane
       }
@@ -276,7 +281,7 @@ in {
       # Keep choose-tree's terminal preview visible; -N starts hidden.
       # -Z zooms tree mode so the preview can use the whole client.
       set -g @session_tree_format '#{?pane_format,#{pane_index}: #{pane_current_command}#{?pane_active,*,}#{?@pi_cache_pane,  #{@pi_cache_pane},},#{?window_format,#{window_index}: #{window_name}#{window_flags}#{?@pi_cache_window,  #{@pi_cache_window},},#{?@pi_cache_session,#{@pi_cache_session}  ,}#{session_windows} windows#{?session_attached, (attached),}}}'
-      bind s display-popup -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E '$HOME/.local/bin/tmux-oil'
+      bind s display-popup -d "~" -B -s 'bg=#000000,fg=#e4e4e4' -w 100% -h 100% -E '$HOME/.local/bin/tmux-oil'
 
       # Theme toggle: prefix + t flips between riced theme and tmux defaults
       # (replaces the built-in clock-mode binding).

@@ -2725,7 +2725,9 @@ local special_argv = special_plan.renames[1].argv
 check(#special_argv == 8 and special_argv[7] == "--" and special_argv[8] == special,
   "special-character rename was not preserved as one argv value")
 local create_argv = special_plan.creates[1].argv
-check(#create_argv == 7 and create_argv[6] == "-s" and create_argv[7] == special_create,
+local expected_home = (vim.env.HOME and vim.env.HOME ~= "") and vim.env.HOME or "~"
+check(#create_argv == 9 and create_argv[6] == "-c" and create_argv[7] == expected_home
+  and create_argv[8] == "-s" and create_argv[9] == special_create,
   "special-character create was not preserved as one argv value")
 local jump_argv = M.jump_argv(first, baseline)
 check(#jump_argv == 6 and jump_argv[4] == "switch-client"

@@ -137,7 +137,7 @@ in {
         set -eu
         sleep 1
         TMUX= "$1" kill-server
-        TMUX= "$1" new-session -d -s "$3" \
+        TMUX= "$1" new-session -d -c "$HOME" -s "$3" \
           "\"$1\" set-option -g @resurrect-processes :all:; exec \"$2\""
       ' sh "$bin" "$restore" "$helper" >"$log" 2>&1 &
 

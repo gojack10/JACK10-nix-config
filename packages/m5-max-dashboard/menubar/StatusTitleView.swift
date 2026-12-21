@@ -55,7 +55,6 @@ private final class StatusMetricView: NSStackView {
 
 // Native fields inside the status button: fixed slots, no title-string reflow.
 final class StatusTitleView: NSStackView {
-    private let cpu = StatusMetricView(label: "CPU", unit: "%", capacity: "000")
     private let memory = StatusMetricView(label: "MEM", unit: "GiB", capacity: "0000.0")
     private let battery = StatusMetricView(label: "BAT", unit: "%", capacity: "000")
     private let power = StatusMetricView(label: "", unit: "W", capacity: "+000.0")
@@ -67,7 +66,7 @@ final class StatusTitleView: NSStackView {
         spacing = 10
         setAccessibilityElement(false)
         // Watts grows left into the outside margin, not into a gap between metrics.
-        for metric in [power, battery, cpu, memory] { addArrangedSubview(metric) }
+        for metric in [power, battery, memory] { addArrangedSubview(metric) }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -92,14 +91,12 @@ final class StatusTitleView: NSStackView {
     }
 
     func update(_ snapshot: Snapshot?, lowPowerMode: Bool) -> String {
-        let cpuText = fixed(snapshot?.number("cpu.utilization"), places: 0)
         let memoryText = fixed(snapshot?.number("memory.in_use_gb"))
         let batteryPercent = snapshot?.number("power.battery_pct")
         let batteryText = fixed(batteryPercent, places: 0)
         let watts = snapshot?.number("power.net_watts")
         let powerText = watts.map { String(format: "%+.1f", $0) } ?? "-"
 
-        cpu.update(cpuText)
         memory.update(memoryText)
         let batteryColor = batteryWarningColor(batteryPercent, lowPowerMode: lowPowerMode) ?? statusTextColor
         battery.update(batteryText, color: batteryColor)
@@ -108,6 +105,6 @@ final class StatusTitleView: NSStackView {
             : (watts ?? 0) < -0.5 ? .systemOrange : statusTextColor
         power.update(powerText, color: powerColor)
         let mode = lowPowerMode ? ", Low Power Mode on" : ""
-        return "Net power \(powerText) watts, battery \(batteryText)%\(mode), CPU \(cpuText)%, memory \(memoryText) GiB"
+        return "Net power \(powerText) watts, battery \(batteryText)%\(mode), memory \(memoryText) GiB"
     }
 }

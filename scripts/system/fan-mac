@@ -130,6 +130,7 @@ cmd_status() {
     if pid="$(daemon_pid)"; then
         if [[ -r "$STATUS_PATH" ]]; then
             local mode state reason cpu gpu die chassis fw demand target cap
+            local base_cap boost_cap boost_tier thermal_label
             mode="$(status_field mode)"
             state="$(status_field state)"
             reason="$(status_field reason)"
@@ -141,12 +142,26 @@ cmd_status() {
             demand="$(status_field demand_rpm)"
             target="$(status_field target_rpm)"
             cap="$(status_field max_cap_rpm)"
-            printf "fan-auto daemon: running (pid %s, mode=%s, state=%s, driver=%s)\n" \
-                "$pid" "$mode" "$state" "$reason"
+            base_cap="$(status_field base_cap_rpm)"
+            boost_cap="$(status_field boost_cap_rpm)"
+            boost_tier="$(status_field boost_tier)"
+            thermal_label="$(status_field thermal_pressure_label)"
+            if [[ -n "$thermal_label" ]]; then
+                printf "fan-auto daemon: running (pid %s, mode=%s, state=%s, driver=%s, thermal=%s, boost=%s)\n" \
+                    "$pid" "$mode" "$state" "$reason" "$thermal_label" "${boost_tier:-0}"
+            else
+                printf "fan-auto daemon: running (pid %s, mode=%s, state=%s, driver=%s)\n" \
+                    "$pid" "$mode" "$state" "$reason"
+            fi
             printf "temps: cpu_max=%s C, gpu_max=%s C, die=%s C, chassis=%s C\n" \
                 "$cpu" "$gpu" "$die" "$chassis"
-            printf "curve: demand=%s RPM, target=%s RPM (cap %s RPM, firmware wants %s RPM)\n" \
-                "$demand" "$target" "$cap" "$fw"
+            if [[ -n "$base_cap" && -n "$boost_cap" ]]; then
+                printf "curve: demand=%s RPM, target=%s RPM (cap %s RPM [base %s / boost %s], firmware wants %s RPM)\n" \
+                    "$demand" "$target" "$cap" "$base_cap" "$boost_cap" "$fw"
+            else
+                printf "curve: demand=%s RPM, target=%s RPM (cap %s RPM, firmware wants %s RPM)\n" \
+                    "$demand" "$target" "$cap" "$fw"
+            fi
         else
             echo "fan-auto daemon: running (pid $pid, waiting for first sample)"
         fi

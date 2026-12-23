@@ -370,13 +370,18 @@ function firstLine(text: string): string {
 /** Runs `fan ARGS` with no terminal: only for when sudo is already cached. */
 export function runFanQuiet(paths: Paths, args: string[]): Promise<FanResult> {
   return new Promise((resolve) => {
-    execFile(paths.fanBin, args, { timeout: 30_000 }, (error, stdout, stderr) => {
-      if (error) {
-        resolve({ ok: false, message: firstLine(stderr) || firstLine(stdout) || error.message });
-      } else {
-        resolve({ ok: true, message: firstLine(stdout) || `fan ${args.join(" ")} done` });
-      }
-    });
+    execFile(
+      paths.fanBin,
+      args,
+      { timeout: 30_000, env: { ...process.env, FAN_NO_SUDO_PROMPT: "1" } },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, message: firstLine(stderr) || firstLine(stdout) || error.message });
+        } else {
+          resolve({ ok: true, message: firstLine(stdout) || `fan ${args.join(" ")} done` });
+        }
+      },
+    );
   });
 }
 

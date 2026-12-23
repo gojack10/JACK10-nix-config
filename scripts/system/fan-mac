@@ -65,6 +65,17 @@ cmd_tui() {
     exec "$FAN_TUI" "$@"
 }
 
+ensure_sudo() {
+    if sudo -n true 2>/dev/null; then
+        return 0
+    fi
+    if [[ "${FAN_NO_SUDO_PROMPT:-0}" == "1" ]]; then
+        echo "fan: sudo credentials expired; retry to authenticate" >&2
+        return 1
+    fi
+    sudo -v
+}
+
 float_le_hex() {
     python3 -c "import struct,sys; print(struct.pack('<f', float(sys.argv[1])).hex())" "$1"
 }
@@ -225,7 +236,7 @@ cmd_install() {
         exit 1
     fi
     stop_legacy_loop
-    sudo -v
+    ensure_sudo
     sudo /usr/bin/install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools
     sudo /usr/bin/install -S -o root -g wheel -m 0755 "$FAN_DAEMON" "$HELPER_PATH"
 
@@ -277,7 +288,7 @@ PLIST
 
 cmd_uninstall() {
     stop_legacy_loop
-    sudo -v
+    ensure_sudo
     sudo /bin/launchctl bootout "system/${LABEL}" 2>/dev/null || true
     sudo rm -f "$PLIST_PATH" "$HELPER_PATH" "$MODE_PATH" "$STATUS_PATH" "$PID_PATH"
     set_firmware_auto
@@ -304,7 +315,7 @@ case "$1" in
     auto)
         stop_legacy_loop
         if [[ -f "$PLIST_PATH" ]]; then
-            sudo -v
+            ensure_sudo
             set_daemon_mode auto
             if ! daemon_pid >/dev/null; then
                 sudo /bin/launchctl kickstart -k "system/${LABEL}" 2>/dev/null || \
@@ -320,7 +331,7 @@ case "$1" in
         ;;
     auto-default)
         stop_legacy_loop
-        sudo -v
+        ensure_sudo
         set_daemon_mode firmware
         set_firmware_auto
         echo "fans returned to Apple firmware auto (run 'fan auto' to re-enable longevity curve)"
@@ -328,14 +339,14 @@ case "$1" in
     rpm)
         rpm="${2:?rpm: need an RPM value}"
         stop_legacy_loop
-        sudo -v
+        ensure_sudo
         set_daemon_mode manual
         set_manual_rpm "$rpm"
         echo "fans pinned to $rpm RPM (run 'fan auto' to resume longevity curve)"
         ;;
     max)
         stop_legacy_loop
-        sudo -v
+        ensure_sudo
         set_daemon_mode manual
         # F0Mx is a soft cap; firmware accepts higher F0Tg and saturates PWM.
         set_manual_rpm "$MAX_RPM"

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# fan — macOS fan control via AppleSMC + always-on longevity LaunchDaemon.
-# Paired with scripts/system/smc.c and scripts/system/fan-daemon.c.
+# fan — macOS fan control via AppleSMC, always-on longevity LaunchDaemon, and TUI.
+# Paired with scripts/system/smc.c, scripts/system/fan-daemon.c, and packages/fan-tui.
 #
 # Usage:
+#   fan               open the interactive TUI (or print status if non-interactive)
+#   fan tui [opts]    open the interactive TUI (--fps N, --status-file PATH, --test)
 #   fan status        show daemon state, live temps, and per-fan RPM/mode
 #   fan auto          enable/resume the longevity fan curve
 #   fan auto-default  yield to Apple firmware auto (until `fan auto` or reboot)
@@ -30,6 +32,38 @@ if [[ -z "$SMC" ]]; then
     exit 1
 fi
 FAN_DAEMON="${FAN_DAEMON:-$(command -v fan-daemon || true)}"
+FAN_TUI="${FAN_TUI:-$(command -v fan-tui || true)}"
+
+usage() {
+    cat <<'EOF'
+usage: fan [command]
+
+Commands:
+  (none)           open the interactive TUI (or print status if non-interactive)
+  tui [opts]       open the interactive TUI (--fps N, --status-file PATH, --test)
+  status           show daemon state, live temps, and per-fan RPM/mode
+  auto             enable/resume the longevity fan curve
+  auto-default     yield to Apple firmware auto (until `fan auto` or reboot)
+  rpm N            pin both fans to N RPM (until `fan auto` or reboot)
+  max              force both fans past firmware F0Mx cap to mechanical max
+  dry-run          print one live curve decision without changing fan state
+  install          install/upgrade and start the root LaunchDaemon (uses sudo)
+  uninstall        remove the root LaunchDaemon and return to firmware auto
+  -h, --help       show this help
+EOF
+}
+
+cmd_tui() {
+    if [[ -z "$FAN_TUI" || ! -x "$FAN_TUI" ]]; then
+        echo "fan: TUI helper not found. Run home-manager switch first." >&2
+        exit 1
+    fi
+    export FAN_TUI_FAN="${FAN_TUI_FAN:-${BASH_SOURCE[0]}}"
+    if [[ -n "$FAN_DAEMON" ]]; then
+        export FAN_TUI_PROBE="${FAN_TUI_PROBE:-$FAN_DAEMON}"
+    fi
+    exec "$FAN_TUI" "$@"
+}
 
 float_le_hex() {
     python3 -c "import struct,sys; print(struct.pack('<f', float(sys.argv[1])).hex())" "$1"
@@ -250,7 +284,20 @@ cmd_uninstall() {
     echo "uninstalled ${LABEL}; fans returned to Apple firmware auto"
 }
 
-case "${1:-status}" in
+if [[ $# -eq 0 ]]; then
+    if [[ -t 0 && -t 1 && -n "$FAN_TUI" && -x "$FAN_TUI" ]]; then
+        cmd_tui
+    else
+        cmd_status
+    fi
+    exit 0
+fi
+
+case "$1" in
+    tui)
+        shift
+        cmd_tui "$@"
+        ;;
     status)
         cmd_status
         ;;
@@ -307,8 +354,11 @@ case "${1:-status}" in
     uninstall)
         cmd_uninstall
         ;;
+    -h|--help|help)
+        usage
+        ;;
     *)
-        echo "usage: $0 {status|auto|auto-default|rpm N|max|dry-run|install|uninstall}" >&2
+        usage >&2
         exit 1
         ;;
 esac

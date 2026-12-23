@@ -1,11 +1,14 @@
 { pkgs, lib, ... }:
 
-# macOS fan control. Builds the smc userspace client (scripts/system/smc.c)
-# and the longevity auto-curve daemon (scripts/system/fan-daemon.c) as Nix
-# derivations, and installs the `fan` wrapper to ~/.local/bin/fan.
+# macOS fan control. Builds the smc userspace client (scripts/system/smc.c),
+# the longevity auto-curve daemon (scripts/system/fan-daemon.c), and the
+# spinning-rotor TUI (packages/fan-tui) as Nix derivations, and installs the
+# unified `fan` CLI/TUI entrypoint to ~/.local/bin/fan.
 #
-# Run `fan install` once to install the root LaunchDaemon (`com.jack.fan-auto`)
-# so the longevity curve stays active across reboots and sleep/wake.
+# Run `fan` in a terminal for the interactive TUI, `fan status` for a one-shot
+# summary, or `fan install` once to install the root LaunchDaemon
+# (`com.jack.fan-auto`) so the longevity curve stays active across reboots and
+# sleep/wake.
 #
 # See scripts/system/smc.c and scripts/system/fan-daemon.c for details:
 #   F0md/F1md = mode (0=auto, 1=manual)
@@ -72,12 +75,23 @@ let
       platforms = lib.platforms.darwin;
     };
   };
+
+  fan-tui = pkgs.callPackage ../../packages/fan-tui {
+    nodejs = pkgs.nodejs_24 or pkgs.nodejs;
+    inherit fan-daemon;
+  };
+
+  fan-cli = pkgs.writeShellScript "fan" (''
+    export SMC="''${SMC:-${smc}/bin/smc}"
+    export FAN_DAEMON="''${FAN_DAEMON:-${fan-daemon}/bin/fan-daemon}"
+    export FAN_TUI="''${FAN_TUI:-${fan-tui}/bin/fan-tui}"
+  '' + builtins.readFile ../../scripts/system/fan-mac);
 in
 {
   home.packages = [ smc fan-daemon ];
 
   home.file.".local/bin/fan" = {
-    source = ../../scripts/system/fan-mac;
+    source = fan-cli;
     executable = true;
     force = true;
   };

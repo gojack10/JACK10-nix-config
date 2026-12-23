@@ -114,9 +114,11 @@ let
       fi
     fi
     [ -f "$file" ] || exit 0
-    while IFS=$'\t' read -r name group; do
+    while IFS=$'\t' read -r name group || [ -n "''${name:-}" ]; do
+      [ -n "$name" ] && [ -n "$group" ] || continue
       # Sessions saved earlier may no longer exist.
-      ${config.programs.tmux.package}/bin/tmux set-option -t "=$name" @oil_group "$group" 2>/dev/null || true
+      # Trailing colon is required for set-option to parse =name as an exact session target.
+      ${config.programs.tmux.package}/bin/tmux set-option -t "=$name:" @oil_group "$group" 2>/dev/null || true
     done < "$file"
   '';
 

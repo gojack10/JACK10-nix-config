@@ -117,6 +117,17 @@ async function readClaude() {
 	return { fetchedAtMs: saved.fetchedAtMs, utilization: saved.utilization };
 }
 
+function hasExpiredQuotaBucket(saved, now = Date.now()) {
+	const quota = saved?.quota;
+	if (!quota || typeof quota !== "object") return false;
+	for (const bucket of Object.values(quota)) {
+		if (!bucket || typeof bucket.remaining_fraction !== "number" || bucket.remaining_fraction >= 1 - 1e-6) continue;
+		const resetMs = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+		if (Number.isFinite(resetMs) && resetMs <= now) return true;
+	}
+	return false;
+}
+
 async function readGemini() {
 	// A quota read must not be what updates agy under its running chats; agy
 	// honours only the value "true".
@@ -131,13 +142,17 @@ async function readGemini() {
 	}
 	if (answer.status !== "SUCCESS" || !quota["gemini-5h"] || !quota["gemini-weekly"])
 		throw new Error(`agy usage answered ${answer.status ?? "without a status"} and no Gemini quota`);
-	return { fetchedAt: Date.now(), quota };
+	return { fetchedAt: Date.now(), source: "agy-usage-json", quota };
 }
 
 const refreshers = {
 	codex,
 	claude: () => refreshReading(path.join(HOME, ".claude/tmux-status/usage.json"), (saved) => saved?.fetchedAtMs, readClaude),
-	gemini: () => refreshReading(path.join(HOME, ".gemini/tmux-status/quota.json"), (saved) => saved?.fetchedAt, readGemini),
+	gemini: () => refreshReading(
+		path.join(HOME, ".gemini/tmux-status/quota.json"),
+		(saved) => (hasExpiredQuotaBucket(saved) ? 0 : saved?.fetchedAt),
+		readGemini,
+	),
 };
 
 const asked = process.argv.slice(2);

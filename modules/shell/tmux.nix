@@ -131,12 +131,18 @@ let
   # Code hook and the Antigravity CLI bridge (~/.gemini/hooks/tmux-status.mjs)
   # publish @pi_cache_state; sessions with @pi_subagent_parent_id are workers.
   agentState = "#{@pi_cache_state}";
+  # Loop publishes per pane rather than overwriting the other agents' aggregate.
+  loopMarkers = "#{W:#{P:#{@sifttext_loop}}}";
+  loopColour = "#{?#{m:*!*,#{@sifttext_loop}},red,#{?#{m:*~*,#{@sifttext_loop}},yellow,#{?#{m:*✓*,#{@sifttext_loop}},green,white}}}";
+  loopEntries = "#{W:#{P:#{?@sifttext_loop,#[fg=${loopColour}]#{@sifttext_loop}#[fg=colour151]∞,}}}";
   agentEntry = nameColour: lib.concatStrings [
     "#{?#{m:*\"busyStartedAt\"*,${agentState}},#[fg=yellow][~],"
-    "#{?#{m:*\"agentDone\":true*,${agentState}},#[fg=green][✓],#[fg=white][ ]}}"
+    "#{?#{m:*\"agentDone\":true*,${agentState}},#[fg=green][✓],"
+    "#{?@pi_cache_state,#[fg=white][ ],#{?${loopMarkers},,#[fg=white][ ]}}}}"
     "#{?#{m:*\"pi\"*,${agentState}},#[fg=white]π,}"
     "#{?#{m:*\"claude\"*,${agentState}},#[fg=colour173]*,}"
     "#{?#{m:*\"antigravity\"*,${agentState}},#[fg=colour69]Λ,}"
+    loopEntries
     " #[fg=${nameColour}]#{session_name}#[fg=white]  "
   ];
   topLevel = entry: "#{?@pi_subagent_parent_id,,${entry}}";

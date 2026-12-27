@@ -1043,10 +1043,10 @@ local function parse_live(output)
     live.agents_by_id = {}
     return live, {}
   end
-  local rows, metadata, agents_by_id = {}, {}, {}
+  local rows, metadata, agents_by_id, loops = {}, {}, {}, {}
   for _, line in ipairs(vim.split(output, "\n", { plain = true })) do
-    local rank, id, name, status, cache_state, parent = line:match(
-      "^(%d+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
+    local rank, id, name, status, cache_state, parent, markers = line:match(
+      "^(%d+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
     if not id or not id:match("^%$%d+$") then fail("invalid live metadata row") end
     validate_name(name)
     rows[#rows + 1] = {
@@ -1055,9 +1055,11 @@ local function parse_live(output)
     }
     metadata[id] = render_cache_status(status, cache_state, M.now_ms())
     agents_by_id[id] = state_agents(cache_state)
+    if markers ~= "" then loops[id] = markers end
   end
   local live = model(rows)
   live.agents_by_id = agents_by_id
+  live.loops = loops
   return live, metadata
 end
 
@@ -1088,6 +1090,27 @@ local function agent_chunks(agents)
   local chunks = {}
   for _, glyph in ipairs(agent_glyphs) do
     if agents and agents[glyph.kind] then chunks[#chunks + 1] = { glyph.text, glyph.group } end
+  end
+  return chunks
+end
+
+-- One balanced box per interactive Loop pane. An inner check can be green
+-- while the parent is still busy. Discovery does not publish a pane marker.
+local loop_colors = {
+  [" "] = "TmuxOilMeta", ["~"] = "TmuxOilYellow", ["✓"] = "TmuxOilGreen", ["!"] = "TmuxOilRed",
+}
+local function loop_chunks(markers)
+  local chunks = {}
+  for box in markers:gmatch("%b[]") do
+    local levels = {}
+    for mark in box:gmatch("%[([^%[%]]+)") do
+      if loop_colors[mark] then levels[#levels + 1] = mark end
+    end
+    if #levels > 0 then
+      for _, mark in ipairs(levels) do chunks[#chunks + 1] = { "[" .. mark, loop_colors[mark] } end
+      for i = #levels, 1, -1 do chunks[#chunks + 1] = { "]", loop_colors[levels[i]] } end
+      chunks[#chunks + 1] = { "∞", "TmuxOilLoop" }
+    end
   end
   return chunks
 end
@@ -1679,10 +1702,16 @@ local function annotate(live, metadata)
   end
   local lines = vim.api.nvim_buf_get_lines(M.buf, 0, -1, false)
   local agents_by_id = live.agents_by_id or {}
-  -- Pad badge-less rows to the widest badge so names stay in one column.
-  local badge_width = 0
-  for _, agents in pairs(agents_by_id) do
-    badge_width = math.max(badge_width, #agent_chunks(agents))
+  -- A session can contain both a cache-status agent and independent Loops.
+  -- Pad to the widest set of status boxes, including nested return markers.
+  local boxes, box_width = {}, 3
+  for _, id in ipairs(live.order) do
+    local badge = agent_chunks(agents_by_id[id])
+    local loops = loop_chunks((live.loops or {})[id] or "")
+    local regular = #loops == 0 or #badge > 0 or (metadata[id] or "") ~= ""
+    local width = (regular and 3 + #badge or 0) + vim.fn.strdisplaywidth(annotation_text({ virt_text = loops }))
+    box_width = math.max(box_width, width)
+    boxes[id] = { regular = regular, badge = badge, loops = loops }
   end
   local statuses, status_col = {}, 0
   for row, id in ipairs(ids) do
@@ -1712,10 +1741,15 @@ local function annotate(live, metadata)
       local prefix = live.tree_prefix_by_id[id] or M.baseline.tree_prefix_by_id[id] or ""
       local label = {}
       if prefix ~= "" then label[#label + 1] = { prefix, "TmuxOilMeta" } end
-      local box = { { marker, marker_group } }
-      local badge = live.by_id[id] ~= nil and agent_chunks(agents_by_id[id]) or {}
-      vim.list_extend(box, badge)
-      box[#box + 1] = { string.rep(" ", badge_width - #badge + 1), marker_group }
+      local row_box = boxes[id]
+      local box = {}
+      if not row_box or row_box.regular or group ~= "Comment" then
+        box[#box + 1] = { marker, marker_group }
+        if row_box then vim.list_extend(box, row_box.badge) end
+      end
+      if row_box and group == "Comment" then vim.list_extend(box, row_box.loops) end
+      local width = vim.fn.strdisplaywidth(annotation_text({ virt_text = box }))
+      box[#box + 1] = { string.rep(" ", box_width - width + 1), marker_group }
       vim.list_extend(label, merge_chunks(box))
       local parent_option = live.parent_option_by_id[id]
       if parent_option and not live.parent_by_id[id] then
@@ -1776,7 +1810,7 @@ function M.poll()
   process = vim.system(M.argv({
     "list-sessions", "-F", rank
       .. "\t#{session_id}\t#{session_name}\t#{@pi_cache_session}"
-      .. "\t#{@pi_cache_state}\t#{@pi_subagent_parent_id}",
+      .. "\t#{@pi_cache_state}\t#{@pi_subagent_parent_id}\t#{W:#{P:#{@sifttext_loop}}}",
   }), { text = true }, vim.schedule_wrap(function(result)
     if generation ~= M.poll_generation or process ~= M.poll_process or not M.ui_active then
       return

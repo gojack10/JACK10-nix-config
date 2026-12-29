@@ -83,6 +83,8 @@
         ./modules/packages/bootstrap-tools.nix
         ./modules/packages/browser-harness.nix
         ./modules/packages/common.nix
+        ./modules/packages/ripgrep.nix
+        ./modules/packages/fd.nix
         ./modules/packages/notion-cli.nix
         ./modules/scripts.nix
         ./modules/shell/zsh.nix
@@ -97,6 +99,8 @@
       minimalSharedModules = [
         ./home.nix
         ./modules/packages/setzer.nix
+        ./modules/packages/ripgrep.nix
+        ./modules/packages/fd.nix
         ./modules/shell/zsh.nix
         ./modules/shell/tmux.nix
         ./modules/shell/git.nix

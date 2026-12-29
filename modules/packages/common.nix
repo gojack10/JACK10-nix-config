@@ -13,8 +13,6 @@
     neovim
     mpv
     python3
-    ripgrep
-    fd
     jq
     tree
     git-filter-repo

@@ -48,10 +48,6 @@ in {
       rsync = "rsync -ah --info=progress2 --no-i-r --stats";
       fastfetch = "fastfetch --logo-position top";
 
-      # Search — always exhaustive (gitignore, hidden files, binaries)
-      fd = "fd -u";
-      rg = "rg -uuu";
-
       # Git aliases (replaces oh-my-zsh git plugin)
       g = "git";
       ga = "git add";

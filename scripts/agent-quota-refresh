@@ -3,7 +3,7 @@
 // open and no quota spent: each provider is asked for its usage answer, never
 // for a model response.
 //
-//   agent-quota-refresh [codex] [claude] [gemini]     (default: all three)
+//   agent-quota-refresh [codex] [claude] [gemini] [ultra]   (default: all configured)
 //
 // - codex:  Pi's own refresh (ChatGPT's usage endpoint, one read per account
 //           per minute across every Pi session and this script) into
@@ -15,6 +15,8 @@
 //           answer Claude Code saves in ~/.claude.json is used instead.
 // - gemini: `agy usage --json` into ~/.gemini/tmux-status/quota.json, where
 //           agy's status line also saves the quota in its payload.
+// - ultra:  stock fx's usage report for the monthly Google AI Ultra pilot,
+//           shared with stock Pi. Never read either client's credentials.
 //
 // A reading under REFRESH_MS old is left alone and a failed read keeps the
 // last one, so any number of menus and status lines can ask. Failures are
@@ -39,10 +41,10 @@ const readJson = (file) => {
 	}
 };
 
-const run = (command, args, options = {}) =>
+const run = (command, args, { acceptErrorOutput = false, ...options } = {}) =>
 	new Promise((resolve, reject) => {
 		const child = execFile(command, args, { timeout: TIMEOUT_MS, maxBuffer: 1 << 24, ...options },
-			(error, stdout) => (error ? reject(error) : resolve(stdout)));
+			(error, stdout) => (error && !(acceptErrorOutput && error.code === 1 && stdout) ? reject(error) : resolve(stdout)));
 		child.stdin.end();
 	});
 
@@ -149,8 +151,44 @@ async function readGemini() {
 	return { fetchedAt: Date.now(), source: "agy-usage-json", quota };
 }
 
+const ultraDir = path.join(HOME, ".local/share/pi-ultra");
+async function readUltra() {
+	// fx also emits structured JSON on an unavailable report (exit 1).
+	let report;
+	try {
+		report = JSON.parse(await run(process.env.TMUX_OIL_FX, ["usage", "--json"], { acceptErrorOutput: true }));
+	} catch {
+		throw new Error("fx usage failed; keeping the last Ultra reading");
+	}
+	if (report?.kind !== "usage" || report.schema_version !== 2) throw new Error("Unexpected fx usage format");
+	if (report.status === "unavailable" && ["google_refresh_needed", "refresh_needed", "google_api_key", "no_gateway_sign_in"].includes(report.reason)) {
+		return { loginRequired: true, checkedAt: Date.now() };
+	}
+	const remaining = report.google?.remaining_percent;
+	const fetchedAt = report.fetched_at_ms;
+	if (report.source !== "google" || report.status !== "ready" || !Number.isFinite(remaining) || remaining < 0 || remaining > 100 ||
+		!Number.isSafeInteger(fetchedAt) || fetchedAt <= 0 || fetchedAt > Date.now() + 60_000) {
+		throw new Error("No valid Ultra balance; keeping the last reading");
+	}
+	const reset = Date.parse(report.google.reset_time);
+	return { fetchedAt, remaining, resetAt: Number.isFinite(reset) ? reset : undefined };
+}
+
+async function ultra() {
+	// Login is explicit. A new authorization invalidates the old account's
+	// cache; a sign-in error must not keep polling every minute.
+	const enabled = fs.statSync(path.join(ultraDir, "meter-enabled"), { throwIfNoEntry: false });
+	if (!enabled || !process.env.TMUX_OIL_FX) return;
+	const since = Math.floor(enabled.mtimeMs);
+	await refreshReading(path.join(ultraDir, "usage.json"), (saved) => {
+		if (saved?.loginRequired && saved.checkedAt >= since) return Infinity;
+		return saved?.fetchedAt >= since ? saved.fetchedAt : 0;
+	}, readUltra);
+}
+
 const refreshers = {
 	codex,
+	ultra,
 	claude: () => refreshReading(path.join(HOME, ".claude/tmux-status/usage.json"), (saved) => saved?.fetchedAtMs, readClaude),
 	gemini: () => refreshReading(
 		path.join(HOME, ".gemini/tmux-status/quota.json"),
@@ -162,7 +200,7 @@ const refreshers = {
 const asked = process.argv.slice(2);
 const names = asked.length > 0 ? asked : Object.keys(refreshers);
 Promise.allSettled(names.map(async (name) => {
-	if (!refreshers[name]) throw new Error(`unknown provider (codex, claude or gemini)`);
+	if (!refreshers[name]) throw new Error(`unknown provider (codex, claude, gemini or ultra)`);
 	await refreshers[name]();
 })).then((results) => {
 	results.forEach((result, index) => {

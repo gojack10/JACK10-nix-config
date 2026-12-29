@@ -42,3 +42,21 @@ JACK10_REVERSE_SSH_TUNNEL_REMOTE_FORWARDS='remote_port:localhost:local_port'
 ```
 
 `hms`, the generic reverse SSH LaunchAgent, `pi-push`, `pi-update`, `pi-setup`, and browser-harness activation all read this shared local env when present.
+
+## Google AI Ultra in Pi (m5-max)
+
+`pi-ultra login` opens **two** user-approved sign-ins. Use the same personal
+Ultra account for stock Pi and Vercel fx. `pi-ultra` starts Pi (initial model:
+Neon); resume with `pi-ultra -c` or `pi-ultra --session <id>`. Use `pi-ultra`
+instead of a bare `pi` in printed resume commands: ordinary `pi` is a separate,
+patched checkout. Never copy the Ultra profile or its credentials into it.
+The [pilot](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) uses
+Unpaid Services data terms; don't send confidential code.
+
+Oil reads the shared **monthly** balance via [fx usage](https://fx.sh/docs/using-fx/usage-and-costs),
+not an inference request or Pi's token. `pi-ultra usage` prints the live report;
+`pi-ultra meter-login` renews just the meter. The profile, isolated fx home and
+balance cache live under `~/.local/share/pi-ultra/`. Direct Claude disappears
+when readings are over a day old and all resets have passed. A fresh Claude
+Code reading or `agent-quota-refresh claude` brings it back. The AGY Claude
+quota is separate. Run `scripts/test-tmux-oil quota` to test without accounts.

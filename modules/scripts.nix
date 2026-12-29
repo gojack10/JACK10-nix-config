@@ -1,14 +1,48 @@
-{ config, lib, pkgs, configSource, ... }:
+{ config, lib, pkgs, configSource, hostname, ... }:
 
 let
   tmux = config.programs.tmux.package;
   # The tmux build: a GitHub source names its owner/repo@commit (Jack's fork).
   tmuxSource = lib.optionalString (tmux.src ? owner && tmux.src ? rev)
     " ${tmux.src.owner}/${tmux.src.repo}@${lib.substring 0 7 tmux.src.rev}";
+  # The Ultra pilot approves the original apps, not an OAuth client copied
+  # into a fork. Keep these exact release binaries out of the normal Pi PATH.
+  ultraEnabled = hostname == "m5-max";
+  ultraApps = pkgs.runCommand "pi-ultra-1.12.0-fx-0.0.21" {
+    pi = pkgs.fetchurl {
+      url = "https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-darwin-arm64.tar.gz";
+      hash = "sha256-+/SouvVF0/Agx19pvEpCIsytXDClJsF9VHFtfHBp8gg=";
+    };
+    fx = pkgs.fetchurl {
+      url = "https://github.com/vercel-labs/fx/releases/download/v0.0.21/fx-macos-aarch64.tar.gz";
+      hash = "sha256-ofeZy3jUMZjeIKoeykkv28yaKR2/oksqGDovgPqB0+s=";
+    };
+  } ''
+    mkdir -p "$out/meter"
+    tar -xzf "$pi" -C "$out"
+    tar -xzf "$fx" -C "$out/meter"
+  '';
+  # Run fx login and usage in the same private, non-project directory. No
+  # inherited API keys, Pi login, unrelated fx workspace or paid fallback.
+  ultraFx = pkgs.writeShellScript "pi-ultra-fx" ''
+    set -eu
+    umask 077
+    dir="$HOME/.local/share/pi-ultra/meter"
+    mkdir -p "$dir"
+    cd "$dir"
+    exec /usr/bin/env -i HOME="$dir" PATH=/usr/bin:/bin TERM="''${TERM:-xterm-256color}" \
+      FX_PROVIDER=google ${ultraApps}/meter/fx "$@"
+  '';
+  piUltra = pkgs.writeShellScript "pi-ultra" (''
+    ULTRA_PI=${ultraApps}/pi
+    ULTRA_FX=${ultraFx}
+    ULTRA_REFRESH=${agentQuotaRefresh}
+  '' + builtins.readFile ../scripts/pi-ultra);
   # Reads every agent's plan quota for tmux-oil's footer. tmux-oil runs it in
   # the background; Claude Code's status line runs the ~/.local/bin copy. It
   # loads Pi's TypeScript refresh module, which needs Node's type stripping.
   agentQuotaRefresh = pkgs.writeShellScript "agent-quota-refresh" ''
+    ${lib.optionalString ultraEnabled "export TMUX_OIL_FX=${ultraFx}"}
     exec ${pkgs.nodejs_24 or pkgs.nodejs}/bin/node ${../scripts/agent-quota-refresh} "$@"
   '';
   tmuxOil = pkgs.writeShellApplication {
@@ -19,6 +53,7 @@ let
     text = ''
       export TMUX_OIL_SHARED_CONFIG=${./editor/files/shared.lua}
       export TMUX_OIL_TREE_MENU_CONFIG=${./editor/files/tree-menu-specific.lua}
+      ${lib.optionalString ultraEnabled "export TMUX_OIL_ULTRA=1"}
       export TMUX_OIL_QUOTA_REFRESH=${agentQuotaRefresh}
       export TMUX_OIL_BUILD='${configSource} - tmux ${tmux.version}${tmuxSource}'
     '' + builtins.readFile ../scripts/tmux-oil;
@@ -73,6 +108,11 @@ in {
     source = ../scripts/hms;
     executable = true;
     force = true;
+  };
+
+  home.file.".local/bin/pi-ultra" = lib.mkIf ultraEnabled {
+    source = piUltra;
+    executable = true;
   };
 
   home.file.".local/bin/pi-setup" = {

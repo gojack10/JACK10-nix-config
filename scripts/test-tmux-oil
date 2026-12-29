@@ -2530,12 +2530,75 @@ SH
 
 if [ "$#" -eq 0 ]; then set -- all; fi
 
+# Read-only quota footer: fake time and provider; never touch real credentials,
+# a live tmux server or a user's cache.
+if [ "${1-}" = quota ] && [ "$#" -eq 1 ]; then
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tmux-oil-quota.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  export HOME="$tmp" TMUX_OIL_FX="$tmp/fx" TMUX_OIL_ULTRA=1
+  dir="$tmp/.local/share/pi-ultra"
+  mkdir -p "$dir" "$tmp/.gemini/tmux-status" "$tmp/.claude/tmux-status"
+  cat >"$tmp/fx" <<'FX'
+#!/bin/sh
+[ "$*" = 'usage --json' ] || exit 2
+cat "$HOME/answer"
+exit "${EXIT_CODE:-0}"
+FX
+  chmod +x "$tmp/fx"
+  touch -t 202601010000 "$dir/meter-enabled"
+  report='{"kind":"usage","schema_version":2,"source":"google","status":"ready","fetched_at_ms":1798400000000,"google":{"remaining_percent":94.9,"reset_time":"2027-01-01T08:00:00Z"}}'
+  echo "$report" >"$tmp/answer"
+  node scripts/agent-quota-refresh ultra
+  cp "$dir/usage.json" "$tmp/good"
+  echo "$report" | sed 's/"google"/"ai_gateway"/' >"$tmp/answer"
+  # Ensure the refresh is due even if the fixture would still be fresh.
+  echo '{"fetchedAt":1,"remaining":10}' >"$dir/usage.json"
+  if node scripts/agent-quota-refresh ultra 2>/dev/null; then exit 1; fi
+  grep -q '"remaining":10' "$dir/usage.json"
+  echo '{"kind":"usage","schema_version":2,"source":"google","status":"unavailable","reason":"refresh_needed"}' >"$tmp/answer"
+  EXIT_CODE=1 node scripts/agent-quota-refresh ultra
+  grep -q '"loginRequired":true' "$dir/usage.json"
+  cp "$tmp/good" "$dir/usage.json"
+  cat >"$tmp/quota.lua" <<'LUA'
+local m, now = _G.tmux_oil, 1798400000000
+local function write(name, data)
+  vim.fn.writefile({vim.json.encode(data)}, vim.env.HOME .. '/' .. name)
+end
+local function claude(at, reset)
+  write('.claude/tmux-status/usage.json', {fetchedAtMs=at, utilization={limits={
+    {kind='weekly_all',percent=100,resets_at=reset}}}})
+end
+local full = {remaining_fraction=1}
+write('.gemini/tmux-status/quota.json', {fetchedAt=now,quota={
+  ['gemini-5h']=full,['gemini-weekly']=full,['3p-5h']=full,['3p-weekly']=full}})
+claude(now-10*86400000, '2026-12-18T09:00:00Z')
+local groups = m.usage_groups(now)
+assert(#groups==2 and m.usage.skip.claude)
+for i, label in ipairs({'GEMINI 5H','GEMINI WEEK','ULTRA MONTH','AGY CLAUDE 5H','AGY CLAUDE WEEK'}) do
+  assert(vim.trim(groups[1][i][1][1])==label)
+end
+assert(groups[1][3][3][1]:find('94.9%%   RESETS') and #groups[2]==3)
+assert(vim.trim(groups[2][1][1][1])=='ROOM')
+assert(m.usage_groups(now+300000)[1][3][3][1]:find('AS OF'))
+assert(not m.usage_groups(now+10*86400000)[1][3][3][1]:find('100.0%%'))
+claude(now, '2026-12-31T09:00:00Z')
+local active=m.usage_groups(now)
+assert(#active==3 and not m.usage.skip.claude and active[1][1][3][1]:find(' 0.0%%'))
+vim.env.TMUX_OIL_ULTRA=nil
+assert(#m.usage_groups(now)[2]==4)
+io.stdout:write('PASS Ultra between Gemini and Opus, not in ROOM; stale Claude hidden, live zero shown\n')
+LUA
+  TMUX="$tmp/unused,1,1" TMUX_OIL_TEST_LUA="$tmp/quota.lua" ./scripts/tmux-oil
+  exit
+fi
+
 if [ "${1-}" = native ] && [ "$#" -eq 1 ]; then
   run_native_case
   exit
 fi
 
 if [ "${1-}" = all ] && [ "$#" -eq 1 ]; then
+  "$0" quota
   "$0" native
   "$0" noop-x
   "$0" state
@@ -2641,7 +2704,7 @@ if [ "${1-}" = apply ] && [ "$#" -eq 1 ]; then
 fi
 
 if [ "${1-}" != state ] || [ "$#" -ne 1 ]; then
-  printf 'usage: %s state|native|noop-x|apply|reconcile CASE|order|ui|popup-open|current-cursor|quit|all\n' "$0" >&2
+  printf 'usage: %s state|quota|native|noop-x|apply|reconcile CASE|order|ui|popup-open|current-cursor|quit|all\n' "$0" >&2
   exit 2
 fi
 

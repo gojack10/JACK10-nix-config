@@ -2283,6 +2283,7 @@ end
 -- - CODEX: ~/.pi/agent/codex-usage-state.json, pooled per plan the way Pi's
 --   quotaBuckets does (extensions/codex-quota-extension/store.ts).
 -- - CLAUDE: Anthropic's usage answer in ~/.claude/tmux-status/usage.json.
+-- - ULTRA MONTH: stock fx's Google allowance, shared with Pi. No weekly pace.
 -- - GEMINI / AGY CLAUDE: agy's quota in ~/.gemini/tmux-status/quota.json.
 -- - ROOM: one row per plan; weekly balance at 10%/day and 5H vs even pace.
 -- Open agent chats keep those files current. This nvim also asks
@@ -2476,6 +2477,17 @@ local function claude_rows(now, windows)
   local saved = read_json(vim.env.HOME .. "/.claude/tmux-status/usage.json") or {}
   local limits, rows = (saved.utilization or {}).limits or {}, {}
   usage.fetched.claude = saved.fetchedAtMs
+  -- A lapsed plan used to show ~100% forever after the last resets. Retire
+  -- the snapshot only after a full day without readings AND all known resets
+  -- have passed. A live zero is still useful. Claude Code or an explicit
+  -- `agent-quota-refresh claude` can revive it with a fresh reading.
+  if type(saved.fetchedAtMs) == "number" and now - saved.fetchedAtMs > 86400000 then
+    local live = false
+    for _, limit in ipairs(limits) do
+      if (iso_ms(limit.resets_at) or 0) > now then live = true end
+    end
+    if not live then usage.skip.claude = true; return {} end
+  end
   for _, kind in ipairs({ "session", "weekly_all", "weekly_scoped" }) do
     for _, limit in ipairs(limits) do
       local model = ((limit.scope or {}).model or {}).display_name
@@ -2491,6 +2503,29 @@ local function claude_rows(now, windows)
   return rows
 end
 
+-- Monthly is a separate allowance, not an agy bucket. Never infer a refill
+-- (including on the last day of a pilot) or count it in weekly ROOM.
+local function ultra_row(now)
+  local dir = vim.env.HOME .. "/.local/share/pi-ultra/"
+  local enabled = vim.uv.fs_stat(dir .. "meter-enabled")
+  local saved = read_json(dir .. "usage.json") or {}
+  local since = enabled and (enabled.mtime.sec * 1000 + math.floor(enabled.mtime.nsec / 1000000))
+  local label = "ULTRA MONTH"
+  if not since or (saved.loginRequired and (tonumber(saved.checkedAt) or 0) >= since) then
+    usage.skip.ultra = true
+    return { { label, DIM }, { since and "pi-ultra meter-login" or "pi-ultra login", DIM } }
+  end
+  local at, remaining = saved.fetchedAt, saved.remaining
+  if type(at) ~= "number" or at < since or type(remaining) ~= "number" or remaining < 0 or remaining > 100 then
+    return { { label, DIM }, { "UNAVAILABLE", DIM } }
+  end
+  usage.fetched.ultra = at
+  local reset = tonumber(saved.resetAt)
+  local suffix = reset and (reset > now and "RESETS " .. countdown(reset - now) or "RESET ?") or ""
+  suffix = as_of(at, now, suffix) or suffix
+  return quota_row(label, remaining, false, suffix ~= "" and "   " .. suffix or "")
+end
+
 -- An untouched window's reset time slides with the clock, so it has none.
 local function gemini_rows(now, windows)
   local saved, rows = read_json(vim.env.HOME .. "/.gemini/tmux-status/quota.json") or {}, {}
@@ -2501,6 +2536,9 @@ local function gemini_rows(now, windows)
     { "AGY CLAUDE", "5H", "3p-5h" },
     { "AGY CLAUDE", "WEEK", "3p-weekly" },
   }) do
+    if window[3] == "3p-5h" and vim.env.TMUX_OIL_ULTRA == "1" then
+      rows[#rows + 1] = ultra_row(now)
+    end
     local bucket = (saved.quota or {})[window[3]] or {}
     local fraction = bucket.remaining_fraction
     if type(fraction) == "number" then
@@ -2554,6 +2592,7 @@ local function align_labels(groups)
 end
 
 local function usage_groups(now)
+  usage.skip = { ultra = vim.env.TMUX_OIL_ULTRA ~= "1" }
   usage.fetched = {} -- when each agent's oldest reading was taken, for usage_refresh
   local windows = {}
   local groups = {}
@@ -2747,8 +2786,9 @@ local function usage_refresh()
   local command, now, due = vim.env.TMUX_OIL_QUOTA_REFRESH, now_ms(), {}
   if not command or command == "" then return end
   usage.asked = usage.asked or {}
-  for _, agent in ipairs({ "codex", "claude", "gemini" }) do
-    if now - ((usage.fetched or {})[agent] or 0) >= REFRESH_MS and now - (usage.asked[agent] or 0) >= REFRESH_MS then
+  for _, agent in ipairs({ "codex", "claude", "gemini", "ultra" }) do
+    if not (usage.skip or {})[agent] and now - ((usage.fetched or {})[agent] or 0) >= REFRESH_MS
+        and now - (usage.asked[agent] or 0) >= REFRESH_MS then
       usage.asked[agent] = now
       due[#due + 1] = agent
     end
